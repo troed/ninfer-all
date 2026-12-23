@@ -381,7 +381,7 @@ void recurrent_range() {
         full_layer.a_log  = a.p();
         full_layer.dt     = dt.p();
         full_layer.o_norm = norm.p();
-        Delta full_d{q.p(), keys.p(), v.p(), beta.p(), decay.p(), gate.p(), out.p()};
+        k::Delta full_d{q.p(), keys.p(), v.p(), beta.p(), decay.p(), gate.p(), out.p()};
         k::delta<G>(full_layer, full_d, conv.p(), state.p(), workspace.p, n,
                     keeps ? k::Trail{full_trail.p(), full_stride} : k::Trail{}, nullptr);
         out.load();
@@ -466,7 +466,8 @@ void recurrent_range() {
             local_layer.a_log  = la.p();
             local_layer.dt     = ldt.p();
             local_layer.o_norm = lnorm.p();
-            Delta local_d{lq.p(), lkeys.p(), lv.p(), lbeta.p(), ldecay.p(), lgate.p(), lout.p()};
+            k::Delta local_d{lq.p(), lkeys.p(), lv.p(), lbeta.p(), ldecay.p(),
+                             lgate.p(), lout.p()};
             k::delta_range<G>(local_layer, local_d, lconv.p(), lstate.p(), lworkspace.p, n,
                               keeps ? k::Trail{ltrail.p(), local_stride} : k::Trail{}, count,
                               nullptr);
