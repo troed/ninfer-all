@@ -1,6 +1,7 @@
 // FP64 references over the actual BF16 inputs, at both releases' head and expert sizes (G).
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
+#include "models/mistral5/shares.h"
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
 #include "cuda_availability.h"
@@ -294,6 +295,232 @@ void recurrent(const std::vector<int>& chunks) {
                                      std::to_string(s[i]) + ", expected " +
                                      std::to_string(state[i]));
         }
+    }
+}
+
+template <class G>
+std::vector<std::pair<int, int>> range_head_splits() {
+    static_assert(G::heads == Nano::heads || G::heads == Flash::heads);
+    if constexpr (G::heads == Nano::heads) {
+        return {{0, 8}, {8, 8}, {16, 8}};
+    } else {
+        return {{0, 12}, {12, 16}, {24, 12}};
+    }
+}
+
+// A compact history slice of `count` heads from `first` of a full layer's history buffer:
+// three rows each of q, k and v, of widths `count` heads' channels.
+std::vector<B> compact_history_slice(const B* full, int full_heads, int first, int count) {
+    const int full_width[3] = {full_heads * key, 3 * full_heads * key,
+                               3 * full_heads * value};
+    const int local_width[3] = {count * key, 3 * count * key, 3 * count * value};
+    const int head_width[3] = {key, 3 * key, 3 * value};
+    std::vector<B> out(gdn_history_values(count));
+    std::size_t full_cursor = 0, local_cursor = 0;
+    for (int segment = 0; segment < 3; ++segment) {
+        for (int row = 0; row < 3; ++row) {
+            const std::size_t from = full_cursor + std::size_t(row) * full_width[segment] +
+                                     std::size_t(first) * head_width[segment];
+            const std::size_t to = local_cursor + std::size_t(row) * local_width[segment];
+            std::memcpy(out.data() + to, full + from,
+                        std::size_t(local_width[segment]) * sizeof(B));
+        }
+        full_cursor += 3 * std::size_t(full_width[segment]);
+        local_cursor += 3 * std::size_t(local_width[segment]);
+    }
+    return out;
+}
+
+// The recurrent mixer of a layer's local head range equals the corresponding slice of the full
+// layer's results bit for bit, and with the full head count delta_range equals delta.
+template <class G>
+void recurrent_range() {
+    constexpr int heads = G::heads;
+    constexpr int Q = heads * key, K = 3 * Q, V = 3 * heads * value;
+    const int head_k = 3 * key, head_v = 3 * value;
+    expect(std::size_t(k::range_history<G>(heads)) == gdn_history_values(heads) &&
+               k::range_history<G>(heads) == k::history<G>,
+           std::string(G::name) + ": range history matches full history");
+    expect(k::range_stride<G>(heads) == gdn_layer_bytes(heads) &&
+               k::range_stride<G>(heads) ==
+                   std::size_t(k::state_values<G>) * sizeof(float) +
+                       std::size_t(k::history<G>) * sizeof(B),
+           std::string(G::name) + ": range stride matches full layer bytes");
+    const auto splits = range_head_splits<G>();
+    for (const int n : {1, 2, 5, k::span_tokens + 3}) {
+        std::mt19937 own(static_cast<std::uint32_t>(heads * 1000 + n));
+        Array<B> qc(4 * Q), kc(4 * K), vc(4 * V), a(heads), dt(heads), norm(heads * value);
+        Array<B> q(std::size_t(n) * Q), keys(std::size_t(n) * K), v(std::size_t(n) * V),
+            beta(std::size_t(n) * heads * 3), decay(std::size_t(n) * heads),
+            gate(std::size_t(n) * heads * value), out(std::size_t(n) * heads * value);
+        Array<float> state(k::state_values<G>);
+        Array<B> conv(k::history<G>);
+        for (Array<B>* values :
+             {&qc, &kc, &vc, &a, &dt, &norm, &q, &keys, &v, &beta, &decay, &gate, &conv}) {
+            values->random(1.f, own);
+        }
+        std::fill(out.host.begin(), out.host.end(), B(0.f));
+        out.upload();
+        state.random(.01f, own);
+        expect(k::span_workspace_bytes<G>(n) == k::range_workspace_bytes<G>(n, heads),
+               std::string(G::name) + ": full span workspace uses the full head count");
+        DeviceBuffer workspace(k::span_workspace_bytes<G>(n));
+        const bool keeps           = n > 1 && n < k::span_tokens;
+        const std::size_t full_stride = k::range_stride<G>(heads);
+        Array<std::byte> full_trail(keeps ? std::size_t(n - 1) * full_stride : std::size_t(1));
+        if (keeps) {
+            std::fill(full_trail.host.begin(), full_trail.host.end(), std::byte{0});
+            full_trail.upload();
+        }
+        const std::vector<float> state_init = state.host;
+        const std::vector<B> conv_init      = conv.host;
+        Layer full_layer{};
+        full_layer.q_conv = qc.p();
+        full_layer.k_conv = kc.p();
+        full_layer.v_conv = vc.p();
+        full_layer.a_log  = a.p();
+        full_layer.dt     = dt.p();
+        full_layer.o_norm = norm.p();
+        Delta full_d{q.p(), keys.p(), v.p(), beta.p(), decay.p(), gate.p(), out.p()};
+        k::delta<G>(full_layer, full_d, conv.p(), state.p(), workspace.p, n,
+                    keeps ? k::Trail{full_trail.p(), full_stride} : k::Trail{}, nullptr);
+        out.load();
+        state.load();
+        conv.load();
+        if (keeps) { full_trail.load(); }
+        const auto check_slice = [&](int first, int count, const std::string& what) {
+            const auto fail = [&](const char* item) {
+                return std::string(G::name) + " n=" + std::to_string(n) + " " + what +
+                       " heads=" + std::to_string(count) + " first=" + std::to_string(first) +
+                       ": " + item;
+            };
+            const int local_q = count * key, local_k = 3 * local_q,
+                      local_v = 3 * count * value;
+            Array<B> lqc(4 * local_q), lkc(4 * local_k), lvc(4 * local_v), la(count),
+                ldt(count), lnorm(count * value);
+            std::memcpy(lqc.host.data(), qc.host.data() + std::size_t(4) * first * key,
+                        lqc.host.size() * sizeof(B));
+            std::memcpy(lkc.host.data(), kc.host.data() + std::size_t(4) * first * head_k,
+                        lkc.host.size() * sizeof(B));
+            std::memcpy(lvc.host.data(), vc.host.data() + std::size_t(4) * first * head_v,
+                        lvc.host.size() * sizeof(B));
+            std::memcpy(la.host.data(), a.host.data() + first, la.host.size() * sizeof(B));
+            std::memcpy(ldt.host.data(), dt.host.data() + first,
+                        ldt.host.size() * sizeof(B));
+            std::memcpy(lnorm.host.data(), norm.host.data() + std::size_t(first) * value,
+                        lnorm.host.size() * sizeof(B));
+            Array<B> lq(std::size_t(n) * local_q), lkeys(std::size_t(n) * local_k),
+                lv(std::size_t(n) * local_v), lbeta(std::size_t(n) * count * 3),
+                ldecay(std::size_t(n) * count),
+                lgate(std::size_t(n) * count * value),
+                lout(std::size_t(n) * count * value);
+            for (int t = 0; t < n; ++t) {
+                std::memcpy(lq.host.data() + std::size_t(t) * local_q,
+                            q.host.data() + std::size_t(t) * Q + std::size_t(first) * key,
+                            std::size_t(local_q) * sizeof(B));
+                std::memcpy(lkeys.host.data() + std::size_t(t) * local_k,
+                            keys.host.data() + std::size_t(t) * K +
+                                std::size_t(first) * head_k,
+                            std::size_t(local_k) * sizeof(B));
+                std::memcpy(lv.host.data() + std::size_t(t) * local_v,
+                            v.host.data() + std::size_t(t) * V +
+                                std::size_t(first) * head_v,
+                            std::size_t(local_v) * sizeof(B));
+                std::memcpy(lbeta.host.data() + std::size_t(t) * count * 3,
+                            beta.host.data() + std::size_t(t) * heads * 3 +
+                                std::size_t(first) * 3,
+                            std::size_t(count) * 3 * sizeof(B));
+                std::memcpy(ldecay.host.data() + std::size_t(t) * count,
+                            decay.host.data() + std::size_t(t) * heads + first,
+                            std::size_t(count) * sizeof(B));
+                std::memcpy(lgate.host.data() + std::size_t(t) * count * value,
+                            gate.host.data() + std::size_t(t) * heads * value +
+                                std::size_t(first) * value,
+                            std::size_t(count) * value * sizeof(B));
+            }
+            std::fill(lout.host.begin(), lout.host.end(), B(0.f));
+            for (Array<B>* values : {&lqc, &lkc, &lvc, &la, &ldt, &lnorm, &lq, &lkeys, &lv,
+                                     &lbeta, &ldecay, &lgate, &lout}) {
+                values->upload();
+            }
+            Array<float> lstate(std::size_t(count) * value * key);
+            std::memcpy(lstate.host.data(),
+                        state_init.data() + std::size_t(first) * value * key,
+                        lstate.host.size() * sizeof(float));
+            lstate.upload();
+            Array<B> lconv(gdn_history_values(count));
+            lconv.host = compact_history_slice(conv_init.data(), heads, first, count);
+            lconv.upload();
+            const std::size_t local_stride = k::range_stride<G>(count);
+            Array<std::byte> ltrail(keeps ? std::size_t(n - 1) * local_stride
+                                          : std::size_t(1));
+            if (keeps) {
+                std::fill(ltrail.host.begin(), ltrail.host.end(), std::byte{0});
+                ltrail.upload();
+            }
+            DeviceBuffer lworkspace(k::range_workspace_bytes<G>(n, count));
+            Layer local_layer{};
+            local_layer.q_conv = lqc.p();
+            local_layer.k_conv = lkc.p();
+            local_layer.v_conv = lvc.p();
+            local_layer.a_log  = la.p();
+            local_layer.dt     = ldt.p();
+            local_layer.o_norm = lnorm.p();
+            Delta local_d{lq.p(), lkeys.p(), lv.p(), lbeta.p(), ldecay.p(), lgate.p(), lout.p()};
+            k::delta_range<G>(local_layer, local_d, lconv.p(), lstate.p(), lworkspace.p, n,
+                              keeps ? k::Trail{ltrail.p(), local_stride} : k::Trail{}, count,
+                              nullptr);
+            lout.load();
+            lstate.load();
+            lconv.load();
+            if (keeps) { ltrail.load(); }
+            for (int t = 0; t < n; ++t) {
+                for (int h = 0; h < count; ++h) {
+                    const B* local_row = lout.host.data() +
+                                         (std::size_t(t) * count + h) * value;
+                    const B* full_row =
+                        out.host.data() +
+                        (std::size_t(t) * heads + (first + h)) * value;
+                    expect(std::memcmp(local_row, full_row,
+                                       std::size_t(value) * sizeof(B)) == 0,
+                           fail("range output row differs"));
+                }
+            }
+            expect(std::memcmp(lstate.host.data(),
+                               state.host.data() + std::size_t(first) * value * key,
+                               std::size_t(count) * value * key * sizeof(float)) == 0,
+                   fail("range state slice differs"));
+            const std::vector<B> expected_conv =
+                compact_history_slice(conv.host.data(), heads, first, count);
+            expect(expected_conv.size() == lconv.host.size() &&
+                       std::memcmp(lconv.host.data(), expected_conv.data(),
+                                   expected_conv.size() * sizeof(B)) == 0,
+                   fail("range convolution slice differs"));
+            if (keeps) {
+                for (int t = 0; t + 1 < n; ++t) {
+                    const std::byte* local_record =
+                        ltrail.host.data() + std::size_t(t) * local_stride;
+                    const std::byte* full_record =
+                        full_trail.host.data() + std::size_t(t) * full_stride;
+                    expect(std::memcmp(local_record,
+                                       full_record +
+                                           std::size_t(first) * value * key * sizeof(float),
+                                       std::size_t(count) * value * key * sizeof(float)) == 0,
+                           fail("range trail state differs"));
+                    const B* local_history = reinterpret_cast<const B*>(
+                        local_record + std::size_t(count) * value * key * sizeof(float));
+                    const B* full_history = reinterpret_cast<const B*>(
+                        full_record + std::size_t(heads) * value * key * sizeof(float));
+                    const std::vector<B> expected_history =
+                        compact_history_slice(full_history, heads, first, count);
+                    expect(std::memcmp(local_history, expected_history.data(),
+                                       expected_history.size() * sizeof(B)) == 0,
+                           fail("range trail history differs"));
+                }
+            }
+        };
+        for (const auto& [first, count] : splits) { check_slice(first, count, "split"); }
+        check_slice(0, heads, "full-head range");
     }
 }
 
@@ -1631,6 +1858,7 @@ void geometry(bool wide_calls) {
     steered_write<G>({0}, 1, 4, 4);                   // one prompt chunk's rows of one sequence
     recurrent<G>({3, 2});
     recurrent<G>({130, 5, 97});
+    recurrent_range<G>();
     for (int routes : {1, 4, selected, most_selected}) { routing<G>(routes); }
     products<G>(1, selected);
     products<G>(6, 14);

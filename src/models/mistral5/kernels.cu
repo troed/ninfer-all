@@ -322,6 +322,26 @@ __global__ void conv_kernel(B* x, Weight weights, B* past, int n) {
     past[c + 2 * Dim] = __float2bfloat16_rn(w);
 }
 
+// conv_kernel for a runtime channel count (a rank's local head slice).
+__global__ void conv_kernel_dyn(B* x, Weight weights, B* past, int dim, int n) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= dim) { return; }
+    float u = get(past, c), v = get(past, c + dim), w = get(past, c + 2 * dim);
+    float a = get(weights, 4 * c), b = get(weights, 4 * c + 1);
+    float d = get(weights, 4 * c + 2), e = get(weights, 4 * c + 3);
+    for (int t = 0; t < n; ++t) {
+        float z        = get(x, t * dim + c);
+        float s        = a * u + b * v + d * w + e * z;
+        x[t * dim + c] = __float2bfloat16_rn(s * sigmoid(s));
+        u              = v;
+        v              = w;
+        w              = z;
+    }
+    past[c]           = __float2bfloat16_rn(u);
+    past[c + dim]     = __float2bfloat16_rn(v);
+    past[c + 2 * dim] = __float2bfloat16_rn(w);
+}
+
 // Block (piece, row j, token t): row j of the three that token t + 1 convolves with.
 __global__ void history_kernel(const B* x, const B* past, B* trail, std::int64_t stride, int dim) {
     const int row = int(blockIdx.z) - 2 + int(blockIdx.y), i = blockIdx.x * 1024 + 4 * threadIdx.x;
@@ -334,8 +354,8 @@ __global__ void history_kernel(const B* x, const B* past, B* trail, std::int64_t
 // Each warp owns one complete row of the transition matrix. Decay once per
 // token, then apply the three rank-one corrections in checkpoint order.
 template <class G>
-__global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int n, Trail trail) {
-    constexpr int heads = G::heads;
+__global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int n, Trail trail,
+                             int heads) {
     int h = blockIdx.y, j = 8 * blockIdx.x + threadIdx.x / 32, lane = threadIdx.x & 31;
     const int at = (h * value + j) * key + lane;
     state += at;
@@ -381,12 +401,12 @@ __global__ void delta_kernel(Delta d, Weight a_log, Weight dt, float* state, int
 }
 
 template <class G>
-__global__ void gate_kernel(B* out, const B* gate, Weight norm) {
+__global__ void gate_kernel(B* out, const B* gate, Weight norm, int heads) {
     int i     = blockIdx.x * value + threadIdx.x;
     float g   = get(gate, i);
     float x   = get(out, i) * (g * sigmoid(g));
     float inv = rsqrtf(reduce(x * x) / value + 1e-5f);
-    out[i]    = __float2bfloat16_rn(x * inv * get(norm, i % (G::heads * value)));
+    out[i]    = __float2bfloat16_rn(x * inv * get(norm, i % (heads * value)));
 }
 
 __global__ void norm_kernel(const B* x, Weight w, Weight bias, B* y, int dim) {
@@ -910,18 +930,21 @@ void combine(const Layer& l, const B* products, const float* weights, B* result,
 }
 
 template <class G>
-void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
-           cudaStream_t stream) {
-    constexpr int heads = G::heads, q = heads * key, k = 3 * q, v = 3 * heads * value;
+void delta_range(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n,
+                 Trail trail, int heads, cudaStream_t stream) {
+    constexpr int full_q = G::heads * key, full_k = 3 * full_q, full_v = 3 * G::heads * value;
+    const int q = heads * key, k = 3 * q, v = 3 * heads * value;
     if (n >= span_tokens) {
-        delta_spans<G>(l, d, conv, state, workspace, n, stream);
+        delta_spans_range<G>(l, d, conv, state, workspace, n, heads, stream);
     } else {
         if (trail.p && n > 1) {
             int offset      = 0;
             const auto keep = [&](const B* x, int dim) {
                 history_kernel<<<dim3((dim + 1023) / 1024, 3, n - 1), 256, 0, stream>>>(
                     x, conv + offset,
-                    reinterpret_cast<B*>(trail.p + state_values<G> * sizeof(float)) + offset,
+                    reinterpret_cast<B*>(trail.p +
+                                         std::size_t(heads) * key * value * sizeof(float)) +
+                        offset,
                     std::int64_t(trail.stride / sizeof(B)), dim);
                 offset += 3 * dim;
             };
@@ -929,14 +952,30 @@ void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int 
             keep(d.k, k);
             keep(d.v, v);
         }
-        conv_kernel<q><<<(q + 255) / 256, 256, 0, stream>>>(d.q, l.q_conv, conv, n);
-        conv_kernel<k><<<(k + 255) / 256, 256, 0, stream>>>(d.k, l.k_conv, conv + 3 * q, n);
-        conv_kernel<v><<<(v + 255) / 256, 256, 0, stream>>>(d.v, l.v_conv, conv + 3 * (q + k), n);
-        delta_kernel<G>
-            <<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n, trail);
+        if (heads == G::heads) {
+            conv_kernel<full_q><<<(full_q + 255) / 256, 256, 0, stream>>>(d.q, l.q_conv, conv, n);
+            conv_kernel<full_k><<<(full_k + 255) / 256, 256, 0, stream>>>(
+                d.k, l.k_conv, conv + 3 * full_q, n);
+            conv_kernel<full_v><<<(full_v + 255) / 256, 256, 0, stream>>>(
+                d.v, l.v_conv, conv + 3 * (full_q + full_k), n);
+        } else {
+            conv_kernel_dyn<<<(q + 255) / 256, 256, 0, stream>>>(d.q, l.q_conv, conv, q, n);
+            conv_kernel_dyn<<<(k + 255) / 256, 256, 0, stream>>>(d.k, l.k_conv, conv + 3 * q, k,
+                                                                 n);
+            conv_kernel_dyn<<<(v + 255) / 256, 256, 0, stream>>>(
+                d.v, l.v_conv, conv + 3 * (q + k), v, n);
+        }
+        delta_kernel<G><<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n,
+                                                                   trail, heads);
     }
-    gate_kernel<G><<<n * heads, value, 0, stream>>>(d.out, d.gate, l.o_norm);
+    gate_kernel<G><<<n * heads, value, 0, stream>>>(d.out, d.gate, l.o_norm, heads);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
+           cudaStream_t stream) {
+    delta_range<G>(l, d, conv, state, workspace, n, trail, G::heads, stream);
 }
 
 void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaStream_t stream) {
@@ -1191,6 +1230,8 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
                                      const B*, B*, B*, void*, int, int, cudaStream_t, bool);      \
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);   \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);     \
+    template void delta_range<G>(const Layer&, Delta, B*, float*, void*, int, Trail, int,         \
+                                 cudaStream_t);                                                  \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);   \
     template void attend_sealed<G>(Attention, void*, const PagedKVLayerView&, const int*, int, int, \
                                    SealedLists, WorkspaceArena&, int, cudaStream_t);              \

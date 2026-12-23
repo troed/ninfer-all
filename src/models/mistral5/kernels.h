@@ -4,6 +4,7 @@
 #include "core/expert_route_bias.h"
 #include "core/paged_kv_view.h"
 #include "models/mistral5/kv_rows.h"
+#include "models/mistral5/shares.h"
 #include "models/mistral5/weights.h"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -20,6 +21,15 @@ using B = __nv_bfloat16;
 // The convolutions' last three rows of the queries, keys and values, and a layer's recurrent state.
 template <class G> inline constexpr int history = 3 * (G::heads * key + 3 * G::heads * (key + value));
 template <class G> inline constexpr int state_values = G::heads * key * value;
+// The same history and combined state-plus-history layout for a local head count.
+template <class G>
+inline constexpr int range_history(int heads) {
+    return static_cast<int>(gdn_history_values(heads));
+}
+template <class G>
+inline constexpr std::size_t range_stride(int heads) {
+    return gdn_layer_bytes(heads);
+}
 inline constexpr int cache_width = 256 + 256 + 128;
 // The bytes a position takes in a layer's cache (kv_rows.h). A target layer rounds its keys, values
 // and index keys to E4M3 over one power of two a 128; its exact rows store them so: the codes of
@@ -177,11 +187,21 @@ struct Trail {
 template <class G>
 void delta(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
            cudaStream_t stream);
+// The same recurrent update and its span workspace for `heads` local heads: the layer's dense
+// slices, compact state and history, and per-token inputs/strides are local to them.
+template <class G>
+void delta_range(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n,
+                 Trail trail, int heads, cudaStream_t stream);
 template <class G>
 std::size_t span_workspace_bytes(int n);
 template <class G>
+std::size_t range_workspace_bytes(int n, int heads);
+template <class G>
 void delta_spans(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n,
                  cudaStream_t stream);
+template <class G>
+void delta_spans_range(const Layer& layer, Delta d, B* conv, float* state, void* workspace, int n,
+                       int heads, cudaStream_t stream);
 
 void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaStream_t stream);
 
