@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -84,6 +85,19 @@ int main() {
     }
     const artifact::Reader reader(artifact_path);
     const std::vector<double> split{1.0, 1.0};
+    const auto binding_group_bytes = [&](auto&& predicate) {
+        std::uint64_t total = 0;
+        std::set<std::size_t> seen;
+        for (const auto& [name, binding] : reader.directory().bindings) {
+            if (!predicate(name)) { continue; }
+            for (const auto& part : binding.parts) {
+                if (seen.insert(part.object.index).second) {
+                    total += reader.geometry(part.object).bytes;
+                }
+            }
+        }
+        return total;
+    };
 
     // The split candidate lists obey the plan's rules and plan to the loaded shares.
     {
@@ -100,6 +114,75 @@ int main() {
             check(model->rank_bytes.size() == 2, "rank byte entries for both ranks");
             check(model->rank_weight_bytes(0) > model->rank_weight_bytes(1),
                   "rank 0 keeps the whole dense layers, head and MTP");
+
+            const std::span<const mistral5::TensorShare> share_span(model->shares);
+            const auto accounted =
+                mistral5::dense_weight_bytes(reader, share_span, true, false, false, false, false);
+            check(accounted.size() == 2 && accounted[0] == model->rank_bytes[0] &&
+                      accounted[1] == model->rank_bytes[1],
+                  "dense_weight_bytes matches loaded device rank bytes under the load flags");
+            const auto defaults = mistral5::dense_weight_bytes(reader, share_span);
+            const auto all_disabled =
+                mistral5::dense_weight_bytes(reader, share_span, false, false, false, false, false);
+            check(defaults == all_disabled,
+                  "dense_weight_bytes default flags disable optional components");
+            const std::uint64_t mtp_bytes = binding_group_bytes([](const std::string& name) {
+                return name.starts_with("mtp/") && name.find("/experts/w") == std::string::npos;
+            });
+            check(accounted[0] == defaults[0] + mtp_bytes,
+                  "dense_weight_bytes adds MTP only when enabled");
+            const std::uint64_t embedding_bytes = binding_group_bytes([](const std::string& name) {
+                return name == "text/tok_embeddings/weight";
+            });
+            if (embedding_bytes > 0) {
+                const auto host_mapped = mistral5::dense_weight_bytes(reader, share_span, true,
+                                                                      false, false, false, true);
+                check(host_mapped[0] + embedding_bytes == accounted[0],
+                      "dense_weight_bytes excludes a host-mapped embedding");
+            }
+            const std::uint64_t proposal_bytes = binding_group_bytes([](const std::string& name) {
+                return name == "proposal/head";
+            });
+            if (proposal_bytes > 0) {
+                const auto with_draft_head = mistral5::dense_weight_bytes(
+                    reader, share_span, true, true, false, false, false);
+                check(with_draft_head[0] == accounted[0] + proposal_bytes,
+                      "dense_weight_bytes adds the draft head only when enabled");
+                const auto head_without_mtp = mistral5::dense_weight_bytes(
+                    reader, share_span, false, true, false, false, false);
+                check(head_without_mtp[0] == accounted[0] - mtp_bytes,
+                      "dense_weight_bytes requires MTP for the draft head");
+            }
+            const std::uint64_t vision_bytes = binding_group_bytes([](const std::string& name) {
+                return name.starts_with("vision/");
+            });
+            if (vision_bytes > 0) {
+                const auto with_vision = mistral5::dense_weight_bytes(reader, share_span, true,
+                                                                      false, true, false, false);
+                check(with_vision[0] == accounted[0] + vision_bytes,
+                      "dense_weight_bytes adds the vision tower only when enabled");
+                const std::uint64_t streamed_bytes =
+                    binding_group_bytes([](const std::string& name) {
+                        constexpr std::string_view prefix =
+                            "vision/vision_encoder/transformer/layers/";
+                        if (!name.starts_with(prefix)) { return false; }
+                        const auto layer = std::string_view(name).substr(prefix.size());
+                        const auto slash = layer.find('/');
+                        if (slash == std::string_view::npos) { return false; }
+                        const auto field = layer.substr(slash + 1);
+                        return field == "attention/wq/weight" ||
+                               field == "attention/wk/weight" ||
+                               field == "attention/wv/weight" ||
+                               field == "attention/wo/weight" ||
+                               field == "feed_forward/w1/weight" ||
+                               field == "feed_forward/w3/weight" ||
+                               field == "feed_forward/w2/weight";
+                    });
+                const auto streamed = mistral5::dense_weight_bytes(reader, share_span, true,
+                                                                   false, true, true, false);
+                check(streamed[0] + streamed_bytes == with_vision[0],
+                      "dense_weight_bytes excludes streamed vision block matrices");
+            }
 
             const auto candidates = mistral5::dense_share_candidates(reader);
             const auto compare_plan = [&](auto geometry) {
