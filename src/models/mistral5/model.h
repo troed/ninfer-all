@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/weight.h"
+#include "models/mistral5/shares.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
 #include "models/expert_parallel.h"
@@ -77,6 +78,21 @@ struct Model {
     std::vector<std::uint64_t> ends;
     std::vector<std::vector<Piece>> pieces;
 
+    // Dense tensor parallelism: per-rank shares of the divided dimensions, rank 0's whole
+    // target layers kept in `layers` beside each rank's compact dense pieces, the divided output
+    // head forms, and non-expert weight bytes materialized on each rank.
+    std::vector<TensorShare> shares;
+    std::vector<std::vector<Layer>> rank_layers;
+    std::vector<Matrix> head_shares;
+    // Target attention layers excluding the MTP block (which runs whole on rank 0).
+    int target_attention = 0;
+    std::vector<std::uint64_t> rank_bytes;
+    std::vector<Weight> norm_shares{}, readout_shares{};
+
+    [[nodiscard]] std::size_t rank_weight_bytes(std::size_t rank) const;
+    [[nodiscard]] const Layer& dense_layer(std::size_t rank, std::size_t layer) const;
+    [[nodiscard]] const Matrix& head_share(std::size_t rank) const;
+
     int hidden() const { return flash ? Flash::hidden : Nano::hidden; }
 
     std::string_view pattern() const { return flash ? Flash::pattern : Nano::pattern; }
@@ -91,6 +107,18 @@ struct Model {
 };
 
 bool is_mistral5(const artifact::Reader& reader);
+// The stored dense weight boundaries shared by every target layer's divided dimensions:
+// GDN key-head ends (multiples of four), attention query-head ends, shared and dense MLP row
+// ends (multiples of 256) and output-head row ends, each also on its stored objects' selection
+// units. Throws artifact::ArtifactError naming a parameter whose stored object cannot be cut.
+ShareCandidates dense_share_candidates(const artifact::Reader& reader);
+// True when every device shares device 0's GPU model and compute capability (also true for one
+// device); on mismatch writes a description to `why`.
+bool dense_parallel_devices_compatible(const DeviceContext& device, std::string* why = nullptr);
+// Materialized bytes of non-expert dense weights on each rank for the given shares: rank 0's
+// whole target layers and head beside each rank's replicated weights and divided pieces.
+std::vector<std::uint64_t> dense_weight_bytes(const artifact::Reader& reader,
+                                              std::span<const TensorShare> shares);
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement,
                             const artifact::MaterializeOptions& materialize, bool mtp,
@@ -98,6 +126,7 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             DeviceContext& device,
                             const StartupObserver* observer,
                             std::span<const double> expert_split = {},
-                            const ExpertRouteCounts& expert_counts = {});
+                            const ExpertRouteCounts& expert_counts = {},
+                            std::span<const double> dense_split     = {});
 
 } // namespace ninfer::models::mistral5

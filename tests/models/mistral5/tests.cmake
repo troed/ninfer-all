@@ -18,6 +18,11 @@ ninfer_add_test(ninfer_mistral5_tekken_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tekken.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer_text ninfer::json)
 
+ninfer_add_test(ninfer_mistral5_dense_load_real_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dense_load_real.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_mistral5_dense_load_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_mistral5_wide_decode_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_decode_real.cpp"
   LIBRARIES ninfer_model_runtime)

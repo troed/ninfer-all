@@ -1,15 +1,19 @@
 #include "models/mistral5/model.h"
+#include "artifact/selection.h"
 #include "artifact/views.h"
+#include "core/qtype.h"
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 namespace ninfer::models::mistral5 {
@@ -41,6 +45,372 @@ bool stored_tiles(const artifact::Reader& reader, const std::string& layer,
     return true;
 }
 
+enum class SplitStorage { Matrix, Weight2D, Weight1D };
+enum class SplitDomain { Gdn, Query, Shared, Dense, Head };
+
+// One dense projection or vector a rank divides, its logical stored shape and the candidate
+// dimension (`TensorShare` fields) that scales into its rows or columns.
+struct SplitFieldSpec {
+    std::string_view suffix;
+    SplitStorage storage;
+    bool rows_axis;
+    std::uint64_t rows, cols;
+    SplitDomain domain;
+    std::uint64_t per_unit;
+};
+
+void validate_split_geometry(const SplitFieldSpec& spec, const WeightGeometry& geometry,
+                             const std::string& name) {
+    if (spec.storage == SplitStorage::Weight1D) {
+        if (geometry.shape.size() != 1 || geometry.shape[0] != spec.cols) {
+            throw artifact::ArtifactError("Mistral 5 dense tensor parallelism: " + name +
+                                          " is not a vector of " + std::to_string(spec.cols) +
+                                          " values");
+        }
+        return;
+    }
+    if (geometry.shape.size() != 2 || geometry.shape[0] != spec.rows ||
+        geometry.shape[1] != spec.cols) {
+        throw artifact::ArtifactError("Mistral 5 dense tensor parallelism: " + name +
+                                      " is not a " + std::to_string(spec.rows) + "x" +
+                                      std::to_string(spec.cols) + " matrix");
+    }
+}
+
+artifact::ObjectSelection split_selection(const SplitFieldSpec& spec,
+                                          const WeightGeometry& geometry,
+                                          std::uint64_t begin, std::uint64_t end,
+                                          const std::string& name) {
+    validate_split_geometry(spec, geometry, name);
+    artifact::ObjectSelection selection;
+    if (spec.storage == SplitStorage::Weight1D) {
+        selection.rows    = {{0, 1}};
+        selection.columns = {{begin, end}};
+    } else if (spec.rows_axis) {
+        selection.rows    = {{begin, end}};
+        selection.columns = {{0, spec.cols}};
+    } else {
+        selection.rows    = {{0, spec.rows}};
+        selection.columns = {{begin, end}};
+    }
+    return selection;
+}
+
+artifact::ObjectSelection full_object_selection(const WeightGeometry& geometry) {
+    artifact::ObjectSelection selection;
+    if (geometry.shape.size() == 1) {
+        selection.rows    = {{0, 1}};
+        selection.columns = {{0, geometry.shape[0]}};
+        return selection;
+    }
+    if (geometry.shape.size() == 2) {
+        selection.rows    = {{0, geometry.shape[0]}};
+        selection.columns = {{0, geometry.shape[1]}};
+        return selection;
+    }
+    throw artifact::ArtifactError("Mistral 5 dense tensor parallelism needs vector or matrix "
+                                  "objects");
+}
+
+artifact::ObjectHandle binding_object_for(const artifact::Reader& reader,
+                                          const std::string& name) {
+    const auto& bindings = reader.directory().bindings;
+    const auto found     = bindings.find(name);
+    if (found == bindings.end() || found->second.parts.empty()) {
+        throw artifact::ArtifactError("Mistral 5 dense tensor parallelism: missing parameter " +
+                                      name);
+    }
+    return found->second.parts.front().object;
+}
+
+template <class G>
+std::vector<SplitFieldSpec> split_fields(char kind, bool has_moe) {
+    constexpr std::uint64_t hidden = G::hidden, width = G::width, mlp = G::mlp;
+    constexpr std::uint64_t heads = G::heads, query_heads = G::query_heads;
+    constexpr std::uint64_t gdp_q = heads * key, gdp_k = 3 * gdp_q,
+                            gdp_v = 3 * heads * value, gdp_out = heads * value;
+    std::vector<SplitFieldSpec> out;
+    if (kind == '-') {
+        out.push_back({"ffn/ffn/w1/weight", SplitStorage::Matrix, true, mlp, hidden,
+                       SplitDomain::Dense, 1});
+        out.push_back({"ffn/ffn/w2/weight", SplitStorage::Matrix, false, hidden, mlp,
+                       SplitDomain::Dense, 1});
+        return out;
+    }
+    if (kind == 'M') {
+        out.push_back({"attention/wq/weight", SplitStorage::Matrix, true, gdp_q, hidden,
+                       SplitDomain::Gdn, key});
+        out.push_back({"attention/wk/weight", SplitStorage::Matrix, true, gdp_k, hidden,
+                       SplitDomain::Gdn, 3 * key});
+        out.push_back({"attention/wv/weight", SplitStorage::Matrix, true, gdp_v, hidden,
+                       SplitDomain::Gdn, 3 * value});
+        out.push_back({"attention/w_decay/weight", SplitStorage::Matrix, true, heads, hidden,
+                       SplitDomain::Gdn, 1});
+        out.push_back({"attention/w_beta/weight", SplitStorage::Matrix, true, 3 * heads, hidden,
+                       SplitDomain::Gdn, 3});
+        out.push_back({"attention/wo_gate/weight", SplitStorage::Matrix, true, gdp_out, hidden,
+                       SplitDomain::Gdn, value});
+        out.push_back({"attention/wo/weight", SplitStorage::Matrix, false, hidden, gdp_out,
+                       SplitDomain::Gdn, value});
+        out.push_back({"attention/q_conv1d/weight", SplitStorage::Weight2D, true, gdp_q, 4,
+                       SplitDomain::Gdn, key});
+        out.push_back({"attention/k_conv1d/weight", SplitStorage::Weight2D, true, gdp_k, 4,
+                       SplitDomain::Gdn, 3 * key});
+        out.push_back({"attention/v_conv1d/weight", SplitStorage::Weight2D, true, gdp_v, 4,
+                       SplitDomain::Gdn, 3 * value});
+        out.push_back({"attention/decay/A_log", SplitStorage::Weight1D, false, 1, heads,
+                       SplitDomain::Gdn, 1});
+        out.push_back({"attention/decay/dt_bias", SplitStorage::Weight1D, false, 1, heads,
+                       SplitDomain::Gdn, 1});
+        out.push_back({"attention/o_norm/weight", SplitStorage::Weight1D, false, 1, gdp_out,
+                       SplitDomain::Gdn, value});
+    } else {
+        out.push_back({"attention/wq/weight", SplitStorage::Matrix, true, query_heads * 256,
+                       hidden, SplitDomain::Query, 256});
+        out.push_back({"attention/wo/weight", SplitStorage::Matrix, false, hidden,
+                       query_heads * 256, SplitDomain::Query, 256});
+    }
+    if (has_moe) {
+        out.push_back({"shared_experts/w1/weight", SplitStorage::Matrix, true, width, hidden,
+                       SplitDomain::Shared, 1});
+        out.push_back({"shared_experts/w2/weight", SplitStorage::Matrix, false, hidden, width,
+                       SplitDomain::Shared, 1});
+    }
+    return out;
+}
+
+std::vector<std::string_view> replicated_fields(char kind, bool has_moe) {
+    std::vector<std::string_view> out;
+    if (kind == '-') {
+        return {"ffn_connection/reader/read_logit",
+                "ffn_connection/writer/write_logit",
+                "ffn_connection/writer/discount/retention_logit",
+                "ffn_norm/weight"};
+    }
+    out = {"attention_connection/reader/read_logit",
+           "attention_connection/writer/write_logit",
+           "attention_connection/writer/discount/retention_logit",
+           "attention_norm/weight"};
+    if (kind != 'M') {
+        for (const std::string_view name :
+             {"attention/wk/weight", "attention/wv/weight",
+              "attention/indexer/wq_b/weight", "attention/indexer/wk/weight",
+              "attention/indexer/weights_proj/weight",
+              "attention/indexer/q_input_norm/weight", "attention/indexer/q_input_norm/bias",
+              "attention/indexer/k_norm/weight", "attention/indexer/k_norm/bias"}) {
+            out.push_back(name);
+        }
+    }
+    if (has_moe) {
+        for (const std::string_view name :
+             {"ffn_connection/reader/read_logit", "ffn_connection/writer/write_logit",
+              "ffn_connection/writer/discount/retention_logit", "ffn_norm/weight",
+              "shortcut_moe_reader/read_logit", "shortcut_moe_pre_norm/weight",
+              "routed_expert_up_proj/weight"}) {
+            out.push_back(name);
+        }
+    }
+    return out;
+}
+
+Matrix* layer_matrix(Layer& layer, std::string_view name) {
+    if (name == "attention/wq/weight") { return &layer.q; }
+    if (name == "attention/wk/weight") { return &layer.k; }
+    if (name == "attention/wv/weight") { return &layer.v; }
+    if (name == "attention/wo/weight") { return &layer.out; }
+    if (name == "attention/w_decay/weight") { return &layer.decay; }
+    if (name == "attention/w_beta/weight") { return &layer.beta; }
+    if (name == "attention/wo_gate/weight") { return &layer.gate; }
+    if (name == "attention/indexer/wq_b/weight") { return &layer.idx_q; }
+    if (name == "attention/indexer/wk/weight") { return &layer.idx_k; }
+    if (name == "attention/indexer/weights_proj/weight") { return &layer.idx_w; }
+    if (name == "ffn/ffn/w1/weight" || name == "shared_experts/w1/weight") {
+        return &layer.up;
+    }
+    if (name == "ffn/ffn/w2/weight" || name == "shared_experts/w2/weight") {
+        return &layer.down;
+    }
+    if (name == "routed_expert_up_proj/weight") { return &layer.expand; }
+    if (name == "routed_expert_down_proj/weight") { return &layer.compress; }
+    if (name == "gate/weight") { return &layer.router; }
+    return nullptr;
+}
+
+Weight* layer_weight(Layer& layer, std::string_view name) {
+    if (name == "attention_connection/reader/read_logit") { return &layer.mixer.read; }
+    if (name == "attention_connection/writer/write_logit") { return &layer.mixer.write; }
+    if (name == "attention_connection/writer/discount/retention_logit") {
+        return &layer.mixer.retention;
+    }
+    if (name == "attention_norm/weight") { return &layer.mixer.norm; }
+    if (name == "ffn_connection/reader/read_logit") { return &layer.ffn.read; }
+    if (name == "ffn_connection/writer/write_logit") { return &layer.ffn.write; }
+    if (name == "ffn_connection/writer/discount/retention_logit") {
+        return &layer.ffn.retention;
+    }
+    if (name == "ffn_norm/weight") { return &layer.ffn.norm; }
+    if (name == "attention/q_conv1d/weight") { return &layer.q_conv; }
+    if (name == "attention/k_conv1d/weight") { return &layer.k_conv; }
+    if (name == "attention/v_conv1d/weight") { return &layer.v_conv; }
+    if (name == "attention/decay/A_log") { return &layer.a_log; }
+    if (name == "attention/decay/dt_bias") { return &layer.dt; }
+    if (name == "attention/o_norm/weight") { return &layer.o_norm; }
+    if (name == "attention/indexer/q_input_norm/weight") { return &layer.idx_norm; }
+    if (name == "attention/indexer/q_input_norm/bias") { return &layer.idx_bias; }
+    if (name == "attention/indexer/k_norm/weight") { return &layer.idx_k_norm; }
+    if (name == "attention/indexer/k_norm/bias") { return &layer.idx_k_bias; }
+    if (name == "shortcut_moe_reader/read_logit") { return &layer.shortcut; }
+    if (name == "shortcut_moe_pre_norm/weight") { return &layer.pre_norm; }
+    if (name == "router_biases") { return &layer.bias; }
+    if (name == "routed_expert_norm/weight") { return &layer.latent_norm; }
+    return nullptr;
+}
+
+std::pair<std::uint64_t, std::uint64_t> share_range(const TensorShare& share,
+                                                    SplitDomain domain) {
+    switch (domain) {
+    case SplitDomain::Gdn: return {share.gdn_begin, share.gdn_end};
+    case SplitDomain::Query: return {share.query_begin, share.query_end};
+    case SplitDomain::Shared: return {share.shared_begin, share.shared_end};
+    case SplitDomain::Dense: return {share.dense_begin, share.dense_end};
+    case SplitDomain::Head: return {share.head_begin, share.head_end};
+    }
+    throw std::logic_error("unknown dense split domain");
+}
+
+template <class G>
+ShareCandidates dense_share_candidates_as(const artifact::Reader& reader) {
+    ShareCandidates out;
+    out.gdn    = unit_positions(G::heads, 4);
+    out.query  = unit_positions(G::query_heads, 1);
+    out.shared = unit_positions(G::width, 256);
+    out.dense  = unit_positions(G::mlp, 256);
+    out.head   = unit_positions(vocab, 1);
+    constexpr int count = int(sizeof(G::pattern)) - 1;
+    const auto ends_for = [&](SplitDomain domain) -> std::vector<std::uint64_t>& {
+        switch (domain) {
+        case SplitDomain::Gdn: return out.gdn;
+        case SplitDomain::Query: return out.query;
+        case SplitDomain::Shared: return out.shared;
+        case SplitDomain::Dense: return out.dense;
+        case SplitDomain::Head: return out.head;
+        }
+        throw std::logic_error("unknown dense split domain");
+    };
+    const auto constrain = [&](SplitDomain domain, const std::string& name,
+                               artifact::ObjectHandle object, const SplitFieldSpec& spec) {
+        const auto& geometry = reader.geometry(object);
+        validate_split_geometry(spec, geometry, name);
+        const auto unit = spec.rows_axis ? artifact::selection_row_unit(geometry)
+                                         : artifact::selection_column_unit(geometry);
+        auto& ends = ends_for(domain);
+        std::erase_if(ends, [&](std::uint64_t end) {
+            return (end * spec.per_unit) % unit != 0;
+        });
+        if (ends.empty()) {
+            throw artifact::ArtifactError(
+                "Mistral 5 dense tensor parallelism: " + name + " (" +
+                reader.directory().tensor(object).id +
+                ") cannot be cut into at least two shares on its stored runs");
+        }
+    };
+    for (int i = 0; i < count; ++i) {
+        const char kind  = G::pattern[i];
+        if (kind == 'E') { continue; }
+        const bool has_moe = i + 1 < count && G::pattern[i + 1] == 'E';
+        const std::string prefix = "text/layers/" + std::to_string(i) + "/";
+        for (const auto& spec : split_fields<G>(kind, has_moe)) {
+            const std::string name = prefix + std::string(spec.suffix);
+            const auto object      = binding_object_for(reader, name);
+            constrain(spec.domain, name, object, spec);
+        }
+    }
+    const std::string head_name = "text/output/weight";
+    const auto head_object      = binding_object_for(reader, head_name);
+    const SplitFieldSpec head_spec{"output/weight", SplitStorage::Matrix, true, vocab, G::hidden,
+                                   SplitDomain::Head, 1};
+    constrain(SplitDomain::Head, head_name, head_object, head_spec);
+    return out;
+}
+
+template <class G>
+std::vector<std::uint64_t> dense_weight_bytes_as(const artifact::Reader& reader,
+                                                 std::span<const TensorShare> shares) {
+    std::vector<std::uint64_t> bytes(shares.size(), 0);
+    if (shares.empty()) { return bytes; }
+    // Rank 0's whole stored objects: every non-expert parameter of the artifact, each object
+    // counted once even when bound to several pieces.
+    std::unordered_set<std::size_t> counted;
+    for (const auto& [name, binding] : reader.directory().bindings) {
+        if (name.find("/experts/w1") != std::string::npos ||
+            name.find("/experts/w2") != std::string::npos) {
+            continue;
+        }
+        for (const auto& part : binding.parts) {
+            if (counted.insert(part.object.index).second) {
+                bytes[0] += reader.geometry(part.object).bytes;
+            }
+        }
+    }
+    std::vector<std::unordered_set<std::size_t>> replicated(shares.size());
+    constexpr int count = int(sizeof(G::pattern)) - 1;
+    for (int i = 0; i < count; ++i) {
+        const char kind  = G::pattern[i];
+        if (kind == 'E') { continue; }
+        const bool has_moe       = i + 1 < count && G::pattern[i + 1] == 'E';
+        const std::string prefix = "text/layers/" + std::to_string(i) + "/";
+        for (const std::string_view suffix : replicated_fields(kind, has_moe)) {
+            const std::string name = prefix + std::string(suffix);
+            const auto object      = binding_object_for(reader, name);
+            const auto& geometry   = reader.geometry(object);
+            for (std::size_t rank = 1; rank < shares.size(); ++rank) {
+                if (replicated[rank].insert(object.index).second) {
+                    bytes[rank] += geometry.bytes;
+                }
+            }
+        }
+        for (const auto& spec : split_fields<G>(kind, has_moe)) {
+            const std::string name = prefix + std::string(spec.suffix);
+            const auto object      = binding_object_for(reader, name);
+            const auto& geometry   = reader.geometry(object);
+            validate_split_geometry(spec, geometry, name);
+            for (std::size_t rank = 0; rank < shares.size(); ++rank) {
+                // Rank 0's row pieces reuse pointers into its whole matrices; only its column
+                // pieces and every peer's pieces are selected objects of their own.
+                if (rank == 0 && spec.rows_axis) { continue; }
+                const auto [begin_value, end_value] = share_range(shares[rank], spec.domain);
+                const auto begin = begin_value * spec.per_unit;
+                const auto end   = end_value * spec.per_unit;
+                const auto selection = split_selection(spec, geometry, begin, end, name);
+                bytes[rank] += artifact::selected_geometry(geometry, selection).bytes;
+            }
+        }
+    }
+    const std::string head_name = "text/output/weight";
+    const auto head_object      = binding_object_for(reader, head_name);
+    const auto& head_geometry   = reader.geometry(head_object);
+    const SplitFieldSpec head_spec{"output/weight", SplitStorage::Matrix, true, vocab, G::hidden,
+                                   SplitDomain::Head, 1};
+    validate_split_geometry(head_spec, head_geometry, head_name);
+    for (std::size_t rank = 1; rank < shares.size(); ++rank) {
+        const auto [begin_value, end_value] = share_range(shares[rank], SplitDomain::Head);
+        const auto selection = split_selection(head_spec, head_geometry, begin_value * 1,
+                                               end_value * 1, head_name);
+        bytes[rank] += artifact::selected_geometry(head_geometry, selection).bytes;
+    }
+    for (const std::string_view suffix : {"norm/weight", "wide_residual_readout/read_logit"}) {
+        const std::string name = "text/" + std::string(suffix);
+        const auto object      = binding_object_for(reader, name);
+        const auto& geometry   = reader.geometry(object);
+        for (std::size_t rank = 1; rank < shares.size(); ++rank) {
+            if (replicated[rank].insert(object.index).second) {
+                bytes[rank] += geometry.bytes;
+            }
+        }
+    }
+    return bytes;
+}
+
 template <class G>
 std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                                ExpertResidency placement,
@@ -49,7 +419,8 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                                bool host_embedding, DeviceContext& device,
                                const StartupObserver* observer,
                                std::span<const double> expert_split,
-                               const ExpertRouteCounts& expert_counts) {
+                               const ExpertRouteCounts& expert_counts,
+                               std::span<const double> dense_split) {
     constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     constexpr const char* pattern = G::pattern;
     constexpr int count = int(sizeof(G::pattern)) - 1;
@@ -93,6 +464,24 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     out.identity.name = reader.directory().metadata.value("name", std::string(G::name));
     out.identity.artifact_id      = reader.artifact_id();
     out.identity.base_artifact_id = reader.base_artifact_id();
+    const std::size_t dense_ranks = dense_split.size();
+    if (dense_ranks) {
+        if (dense_ranks < 2 || dense_ranks != device.size()) {
+            throw std::invalid_argument(
+                "Mistral 5 dense tensor parallelism needs one split weight per device, two or more");
+        }
+        std::string why;
+        if (!dense_parallel_devices_compatible(device, &why)) {
+            throw std::invalid_argument(why);
+        }
+        const auto candidates = dense_share_candidates(reader);
+        out.shares            = plan_tensor_shares<G>(candidates, dense_split);
+        if (out.shares.size() != device.size()) {
+            throw std::invalid_argument(
+                "Mistral 5 dense tensor parallelism planned a different number of shares");
+        }
+        out.rank_bytes.assign(dense_ranks, 0);
+    }
     artifact::Binder binder(reader);
     const auto resource = [&](std::string_view role) {
         const auto bytes = binder.host_object(binder.resource("text", role));
@@ -112,6 +501,44 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     front.public_token_count = vocab;
     std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending, pinned;
     std::vector<std::pair<Matrix*, artifact::ObjectHandle>> mxfp8;
+    std::vector<std::unordered_set<std::size_t>> rank_handles(dense_ranks);
+    const auto add_rank_bytes = [&](std::size_t rank, artifact::ObjectHandle handle,
+                                    std::uint64_t bytes) {
+        if (rank >= dense_ranks) { return; }
+        if (rank_handles[rank].insert(handle.index).second) { out.rank_bytes[rank] += bytes; }
+    };
+    struct SelectedMatrixAssignment {
+        Matrix* target;
+        artifact::ObjectHandle handle;
+    };
+    struct SelectedWeightAssignment {
+        Weight* target;
+        artifact::ObjectHandle handle;
+    };
+    struct RowViewMatrixAssignment {
+        Matrix* target;
+        const Matrix* source;
+        std::int64_t row_begin;
+        std::int64_t rows;
+        int cols;
+    };
+    struct RowViewWeightAssignment {
+        Weight* target;
+        const Weight* source;
+        std::uint64_t byte_offset;
+    };
+    struct TargetLayerInfo {
+        int index;
+        char kind;
+        std::string prefix;
+        bool has_moe;
+    };
+    std::vector<SelectedMatrixAssignment> selected_matrices;
+    std::vector<SelectedWeightAssignment> selected_weights;
+    std::vector<RowViewMatrixAssignment> row_view_matrices;
+    std::vector<RowViewWeightAssignment> row_view_weights;
+    std::vector<TargetLayerInfo> target_infos;
+    target_infos.reserve(std::size_t(count));
     std::string component = "text/";
     // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, a Weight the one format
     // `type`.
@@ -126,6 +553,10 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                                           " needs a contiguous weight at the start of its object");
         }
         const auto object = ref.binding.parts.front().object;
+        if (dense_ranks && name.find("/experts/w1") == std::string::npos &&
+            name.find("/experts/w2") == std::string::npos) {
+            add_rank_bytes(0, object, reader.geometry(object).bytes);
+        }
         Weight* data      = nullptr;
         if constexpr (matrix) {
             const auto& geometry = reader.geometry(object);
@@ -205,6 +636,10 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         auto& l               = drafting ? out.mtp->layer : out.layers.emplace_back();
         l.kind                = drafting ? '*' : pattern[i];
         const std::string p   = "layers/" + std::to_string(drafting ? 0 : i) + "/";
+        if (!drafting) {
+            target_infos.push_back(
+                {i, l.kind, p, i + 1 < count && pattern[i + 1] == 'E'});
+        }
         const auto connection = [&](Connection& x, const std::string& name) {
             const auto base = p + name + "_connection/";
             if (!drafting) {
@@ -356,6 +791,146 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
     std::optional<artifact::ParameterReference> drafts;
     if (mtp && draft_head) {
         drafts = binder.parameter("proposal/head", {vocab, hidden}, artifact::Residency::Device);
+        if (dense_ranks) {
+            const auto object = drafts->binding.parts.front().object;
+            add_rank_bytes(0, object, reader.geometry(object).bytes);
+        }
+    }
+    if (dense_ranks) {
+        const std::size_t layer_count = out.layers.size();
+        out.rank_layers.assign(dense_ranks, std::vector<Layer>(layer_count));
+        out.head_shares.resize(dense_ranks);
+        out.norm_shares.resize(dense_ranks);
+        out.readout_shares.resize(dense_ranks);
+        std::map<std::pair<std::size_t, std::size_t>, artifact::ObjectHandle> replica_copies;
+        const auto replicate_object = [&](const std::string& full_name,
+                                          std::size_t rank) -> artifact::ObjectHandle {
+            const auto object   = binding_object_for(reader, full_name);
+            const auto key      = std::pair<std::size_t, std::size_t>{rank, object.index};
+            const auto found    = replica_copies.find(key);
+            if (found != replica_copies.end()) { return found->second; }
+            const auto& geometry = reader.geometry(object);
+            const auto handle =
+                binder.select_device(object, full_object_selection(geometry), rank);
+            add_rank_bytes(rank, handle, binder.geometry(handle).bytes);
+            replica_copies.emplace(key, handle);
+            return handle;
+        };
+        const auto split_matrix = [&](std::size_t rank, const std::string& full_name,
+                                      Matrix* target, Matrix* whole, const SplitFieldSpec& spec,
+                                      std::uint64_t begin, std::uint64_t end) {
+            const auto object    = binding_object_for(reader, full_name);
+            const auto& geometry = reader.geometry(object);
+            validate_split_geometry(spec, geometry, full_name);
+            if (rank == 0 && spec.rows_axis) {
+                row_view_matrices.push_back(
+                    {target, whole, std::int64_t(begin), std::int64_t(end - begin), int(spec.cols)});
+                return;
+            }
+            const auto selection = split_selection(spec, geometry, begin, end, full_name);
+            const auto handle    = binder.select_device(object, selection, rank);
+            add_rank_bytes(rank, handle, binder.geometry(handle).bytes);
+            selected_matrices.push_back({target, handle});
+        };
+        const auto split_weight = [&](std::size_t rank, const std::string& full_name,
+                                      Weight* target, Weight* whole, const SplitFieldSpec& spec,
+                                      std::uint64_t begin, std::uint64_t end) {
+            const auto object    = binding_object_for(reader, full_name);
+            const auto& geometry = reader.geometry(object);
+            validate_split_geometry(spec, geometry, full_name);
+            if (rank == 0 && spec.rows_axis) {
+                if (geometry.layout != QuantLayout::Contiguous || geometry.code_bytes_per_row == 0) {
+                    throw artifact::ArtifactError("Mistral 5 dense tensor parallelism: " +
+                                                  full_name +
+                                                  " rows need a contiguous stored vector");
+                }
+                row_view_weights.push_back(
+                    {target, whole, begin * geometry.code_bytes_per_row});
+                return;
+            }
+            const auto selection = split_selection(spec, geometry, begin, end, full_name);
+            const auto handle    = binder.select_device(object, selection, rank);
+            add_rank_bytes(rank, handle, binder.geometry(handle).bytes);
+            selected_weights.push_back({target, handle});
+        };
+        for (std::size_t li = 0; li < target_infos.size() && li < layer_count; ++li) {
+            const auto& info  = target_infos[li];
+            Layer& whole_layer = out.layers[li];
+            for (std::size_t rank = 0; rank < dense_ranks; ++rank) {
+                Layer& layer = out.rank_layers[rank][li];
+                if (rank != 0) {
+                    for (const std::string_view suffix :
+                         replicated_fields(info.kind, info.has_moe)) {
+                        const std::string full_name =
+                            "text/" + info.prefix + std::string(suffix);
+                        const auto handle = replicate_object(full_name, rank);
+                        if (Matrix* field = layer_matrix(layer, suffix)) {
+                            selected_matrices.push_back({field, handle});
+                        } else if (Weight* field = layer_weight(layer, suffix)) {
+                            selected_weights.push_back({field, handle});
+                        } else {
+                            throw artifact::ArtifactError(
+                                "Mistral 5 dense tensor parallelism: no layer field " +
+                                std::string(suffix));
+                        }
+                    }
+                }
+                for (const auto& spec : split_fields<G>(info.kind, info.has_moe)) {
+                    const std::string full_name =
+                        "text/" + info.prefix + std::string(spec.suffix);
+                    const auto [begin_value, end_value] =
+                        share_range(out.shares[rank], spec.domain);
+                    const auto begin = begin_value * spec.per_unit;
+                    const auto end   = end_value * spec.per_unit;
+                    if (spec.storage == SplitStorage::Matrix) {
+                        Matrix* target = layer_matrix(layer, spec.suffix);
+                        Matrix* whole  = layer_matrix(whole_layer, spec.suffix);
+                        if (target == nullptr || whole == nullptr) {
+                            throw artifact::ArtifactError(
+                                "Mistral 5 dense tensor parallelism: no matrix field " +
+                                std::string(spec.suffix));
+                        }
+                        split_matrix(rank, full_name, target, whole, spec, begin, end);
+                    } else {
+                        Weight* target = layer_weight(layer, spec.suffix);
+                        Weight* whole  = layer_weight(whole_layer, spec.suffix);
+                        if (target == nullptr || whole == nullptr) {
+                            throw artifact::ArtifactError(
+                                "Mistral 5 dense tensor parallelism: no vector field " +
+                                std::string(spec.suffix));
+                        }
+                        split_weight(rank, full_name, target, whole, spec, begin, end);
+                    }
+                }
+            }
+        }
+        const std::string head_name = "text/output/weight";
+        const auto head_object      = binding_object_for(reader, head_name);
+        const auto& head_geometry   = reader.geometry(head_object);
+        const SplitFieldSpec head_spec{"output/weight", SplitStorage::Matrix, true, vocab, hidden,
+                                       SplitDomain::Head, 1};
+        validate_split_geometry(head_spec, head_geometry, head_name);
+        for (std::size_t rank = 0; rank < dense_ranks; ++rank) {
+            const auto [begin, end] = share_range(out.shares[rank], SplitDomain::Head);
+            if (rank == 0) {
+                row_view_matrices.push_back({&out.head_shares[rank], &out.head,
+                                             std::int64_t(begin), std::int64_t(end - begin),
+                                             hidden});
+            } else {
+                const auto selection =
+                    split_selection(head_spec, head_geometry, begin, end, head_name);
+                const auto handle = binder.select_device(head_object, selection, rank);
+                add_rank_bytes(rank, handle, binder.geometry(handle).bytes);
+                selected_matrices.push_back({&out.head_shares[rank], handle});
+            }
+        }
+        for (std::size_t rank = 1; rank < dense_ranks; ++rank) {
+            selected_weights.push_back(
+                {&out.norm_shares[rank], replicate_object("text/norm/weight", rank)});
+            selected_weights.push_back(
+                {&out.readout_shares[rank],
+                 replicate_object("text/wide_residual_readout/read_logit", rank)});
+        }
     }
     StoredExpertBanks stored(reader, banks,
                              {.experts    = experts,
@@ -392,16 +967,106 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
     if (drafts) { out.mtp->head = native_weight(artifact::bind_view(*drafts, out.backing)); }
+    if (dense_ranks) {
+        for (std::size_t rank = 0; rank < dense_ranks; ++rank) {
+            for (std::size_t i = 0; i < out.layers.size(); ++i) {
+                out.rank_layers[rank][i] = out.layers[i];
+            }
+        }
+        for (const auto& assignment : selected_weights) {
+            *assignment.target = out.backing.device_parent(assignment.handle).data;
+        }
+        for (const auto& assignment : selected_matrices) {
+            const auto& parent = out.backing.device_parent(assignment.handle);
+            Matrix& matrix     = *assignment.target;
+            matrix.data        = parent.data;
+            matrix.coded       = parent.geometry.format == QType::BF16_C12_G256;
+            matrix.values      = static_cast<std::int64_t>(parent.geometry.elements);
+            matrix.scales      = parent.geometry.format == QType::MXFP8
+                                     ? parent.data + parent.geometry.scale_offset
+                                     : nullptr;
+        }
+        const auto matrix_row_bytes = [](const Matrix& matrix, std::int64_t rows, int cols) {
+            return matrix.coded      ? rows * (cols / 256) * 400
+                   : matrix.scales   ? rows * cols
+                                     : rows * cols * std::int64_t(sizeof(std::uint16_t));
+        };
+        for (const auto& assignment : row_view_matrices) {
+            const Matrix& source = *assignment.source;
+            const auto offset =
+                matrix_row_bytes(source, assignment.row_begin, assignment.cols);
+            Matrix& matrix = *assignment.target;
+            matrix.data    = static_cast<const std::byte*>(source.data) + offset;
+            matrix.coded   = source.coded;
+            matrix.values  = assignment.rows * assignment.cols;
+            matrix.scales  = source.scales != nullptr
+                                 ? static_cast<const std::byte*>(source.scales) +
+                                       assignment.row_begin * (assignment.cols / 32)
+                                 : nullptr;
+        }
+        for (const auto& assignment : row_view_weights) {
+            *assignment.target =
+                static_cast<const std::byte*>(*assignment.source) + assignment.byte_offset;
+        }
+        out.norm_shares[0]    = out.norm;
+        out.readout_shares[0] = out.readout;
+    }
     out.banks = std::move(stored).resolve(reader, out.backing);
     if (!banks.empty()) {
         for (const auto& file : reader.directory().files) {
             out.files.push_back(file.path ? path.parent_path() / *file.path : path);
         }
     }
+    out.target_attention = out.attention - (mtp ? 1 : 0);
     return model;
 }
 
 } // namespace
+
+std::size_t Model::rank_weight_bytes(std::size_t rank) const {
+    return static_cast<std::size_t>(rank_bytes.at(rank));
+}
+
+const Layer& Model::dense_layer(std::size_t rank, std::size_t layer) const {
+    return rank_layers.at(rank).at(layer);
+}
+
+const Matrix& Model::head_share(std::size_t rank) const { return head_shares.at(rank); }
+
+ShareCandidates dense_share_candidates(const artifact::Reader& reader) {
+    const auto& c = reader.directory().component("text").config;
+    if (!c.contains("dim")) {
+        throw artifact::ArtifactError(
+            "Mistral 5 dense tensor parallelism: the text config has no hidden size");
+    }
+    if (c.at("dim") == Nano::hidden) { return dense_share_candidates_as<Nano>(reader); }
+    if (c.at("dim") == Flash::hidden) { return dense_share_candidates_as<Flash>(reader); }
+    throw artifact::ArtifactError(
+        "Mistral 5 dense tensor parallelism: unrecognized text hidden size");
+}
+
+bool dense_parallel_devices_compatible(const DeviceContext& device, std::string* why) {
+    std::vector<DenseDevice> devices;
+    devices.reserve(device.size());
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        const auto& context = device.rank(rank);
+        devices.push_back({std::string(context.props.name), context.compute_capability()});
+    }
+    return dense_devices_compatible(devices, why);
+}
+
+std::vector<std::uint64_t> dense_weight_bytes(const artifact::Reader& reader,
+                                              std::span<const TensorShare> shares) {
+    const auto& c = reader.directory().component("text").config;
+    if (!c.contains("dim")) {
+        throw artifact::ArtifactError(
+            "Mistral 5 dense tensor parallelism: the text config has no hidden size");
+    }
+    if (c.at("dim") == Nano::hidden) { return dense_weight_bytes_as<Nano>(reader, shares); }
+    if (c.at("dim") == Flash::hidden) { return dense_weight_bytes_as<Flash>(reader, shares); }
+    throw artifact::ArtifactError(
+        "Mistral 5 dense tensor parallelism: unrecognized text hidden size");
+}
 
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement,
@@ -409,11 +1074,12 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             bool draft_head, bool vision, bool stream_vision, bool host_embedding,
                             DeviceContext& device,
                             const StartupObserver* observer, std::span<const double> expert_split,
-                            const ExpertRouteCounts& expert_counts) {
+                            const ExpertRouteCounts& expert_counts,
+                            std::span<const double> dense_split) {
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
     return as(reader, path, placement, materialize, mtp, draft_head, vision, stream_vision,
-              host_embedding, device, observer, expert_split, expert_counts);
+              host_embedding, device, observer, expert_split, expert_counts, dense_split);
 }
 
 } // namespace ninfer::models::mistral5
