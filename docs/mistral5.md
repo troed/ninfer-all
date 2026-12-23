@@ -156,9 +156,13 @@ not controlled, so the disk timings do not establish a speed gain.
 ## Prompts and generation
 
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)
-or `max`. The model can emit a reasoning block even at low effort. `--no-thinking` selects
-low effort. The sampler uses temperature 1, top-p 1 and min-p 0.005 with NInfer's 64-candidate
-limit. Video is unavailable. Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OpenUncensored-LoRA-NInfer-all) with an unedited Mistral 5 Nano base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
+or `max`. The model was not trained with a no-thinking mode and can emit a reasoning block even at
+low effort. Disabled thinking (`--no-thinking`, `--reasoning-effort none` or `off`,
+`enable_thinking: false`, or `reasoning_effort: "none"`) selects low effort and ends the generation
+prompt with an empty closed `[THINK][/THINK]` block, so the model starts its answer directly.
+Explicit `low` effort leaves the model free to open a block. The engine adds the closed block to
+artifacts whose embedded template predates this rule. The sampler uses temperature 1, top-p 1 and
+min-p 0.005 with NInfer's 64-candidate limit. Video is unavailable. Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OpenUncensored-LoRA-NInfer-all) with an unedited Mistral 5 Nano base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
 `--lora` loads llama.cpp LoRA adapters that remove up to four
 directions from each decoder layer's mixer output and dense or shared-expert FFN output, which a
@@ -173,7 +177,8 @@ reasoning while it waits for tool results in the current turn. The engine applie
 every Mistral 5 file, whatever its embedded template does.
 
 Typed decisions and reranking read the first answer token after an empty `[THINK][/THINK]` block.
-Ordinary chat at low effort still lets the model open a thought.
+Ordinary chat at explicit low effort still lets the model open a thought; disabled thinking closes
+the empty block in the prompt.
 
 Tool calls follow mistral-common's v15 encoding. The tools come before the first user turn, an
 assistant's calls follow its text as `[TOOL_CALLS]NAME[ARGS]{...}` without call ids, and each

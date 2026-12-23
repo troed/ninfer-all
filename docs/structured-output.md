@@ -156,8 +156,8 @@ always strict.
 
 Structured responses default to thinking disabled when no reasoning mode or budget is requested.
 This default takes precedence over `--default-reasoning-effort`. On Mistral 5 it selects
-low effort. Its response grammar starts with final content even if the request sets a higher
-effort in the prompt.
+low effort and ends the prompt with an empty closed `[THINK][/THINK]` block. Its response grammar
+starts with final content even if the request sets a higher effort in the prompt.
 
 On models that start in reasoning, the server supports explicit thinking and thinking budgets.
 The server returns reasoning in its normal channel,
