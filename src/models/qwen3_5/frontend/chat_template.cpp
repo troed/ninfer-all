@@ -434,6 +434,11 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     const bool mistral = options.tool_call_syntax == ToolCallSyntax::Mistral5;
     if (mistral && !context.contains("preserve_thinking")) context["preserve_thinking"] = true;
     const bool drop_history = mistral && !context.value("preserve_thinking", true);
+    // Mistral 5 was not trained with a no-thinking mode. Disabled thinking keeps low effort and
+    // ends the generation prompt with an empty closed reasoning block, as typed decisions do, so
+    // the model starts its answer directly. Older embedded templates omit that block; the
+    // maintained template writes it, and this renderer supplies it when absent.
+    const bool mistral_no_thinking = mistral && context.value("enable_thinking", true) == false;
     std::size_t keep_from = 0;
     if (drop_history) {
         for (std::size_t i = messages.size(); i > 0; --i) {
@@ -639,9 +644,9 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
         result.model_opens_reasoning = true;
     } else if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
-        // A forced call's prompt ends inside the call.
+        // A forced call's prompt ends inside the call; disabled thinking closed an empty block.
         result.model_opens_reasoning = new_turn && options.forced_tool_name.empty() &&
-                                       !options.open_answer;
+                                       !options.open_answer && !mistral_no_thinking;
     } else if (options.tool_call_syntax == ToolCallSyntax::Muse) {
         // A forced call's prompt ends inside the call; thinking off closed an empty reasoning
         // message.
@@ -868,6 +873,13 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         output.text.append(kMuseStart);
         output.text.append(kMuseAssistant);
     }
+    const std::string closed_mistral_thought =
+        std::string(kMistral5ThinkOpen) + std::string(kMistral5ThinkClose);
+    const auto close_mistral_thought = [&] {
+        if (!output.text.ends_with(closed_mistral_thought)) {
+            output.text.append(closed_mistral_thought);
+        }
+    };
     if (options.open_answer && (options.tool_call_syntax == ToolCallSyntax::Inkling ||
                                 options.tool_call_syntax == ToolCallSyntax::Mistral5)) {
         if (!new_turn || !options.forced_tool_name.empty()) {
@@ -876,14 +888,14 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         }
         if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
             // Low effort still lets the model open a thought. Read labels after its close.
-            output.text.append(kMistral5ThinkOpen);
-            output.text.append(kMistral5ThinkClose);
+            close_mistral_thought();
         } else {
             // Inkling writes its own block header. Supply the opener for the first text token.
             output.text.append(kInklingHeader);
             output.text.append(kInklingText);
         }
     }
+    if (mistral_no_thinking && new_turn) { close_mistral_thought(); }
     if (!options.forced_tool_name.empty()) {
         // The syntax's call opens with the function name; everything the model produces after
         // this can only continue that call. The name is caller text, so it is a literal span like

@@ -2,9 +2,11 @@
     the model settings (a JSON response format's schema and the reasoning effort) before the first
     user turn, system messages where they stand, consecutive user or assistant messages merged, an
     assistant's reasoning as a [THINK] block and its calls as [TOOL_CALLS]name[ARGS]arguments, each
-    tool result in its own [TOOL_RESULTS] block, in the order of the calls it answers. -#}
+    tool result in its own [TOOL_RESULTS] block, in the order of the calls it answers. The model was
+    trained with low, high and max effort only; disabled thinking writes low effort and ends the
+    generation prompt with an empty closed [THINK] block so the model starts its answer directly. -#}
 {{- '<s>' -}}
-{%- set ns = namespace(tools='', settings='', schema=none, effort='high') -%}
+{%- set ns = namespace(tools='', settings='', schema=none, effort='high', no_think=false) -%}
 {%- if tools is defined and tools -%}
     {%- set declared = namespace(entries=[]) -%}
     {%- for tool in tools -%}
@@ -25,7 +27,10 @@
         {{- raise_exception('Mistral 5 takes a text, JSON object or JSON Schema response format') -}}
     {%- endif -%}
 {%- endif -%}
-{%- if (enable_thinking is defined and not enable_thinking) or (reasoning_effort is defined and reasoning_effort == 'low') -%}
+{%- if (enable_thinking is defined and not enable_thinking) or (reasoning_effort is defined and (reasoning_effort == 'none' or reasoning_effort == 'off' or reasoning_effort == 'no_think')) -%}
+    {%- set ns.no_think = true -%}
+    {%- set ns.effort = 'low' -%}
+{%- elif reasoning_effort is defined and reasoning_effort == 'low' -%}
     {%- set ns.effort = 'low' -%}
 {%- elif reasoning_effort is defined and reasoning_effort == 'max' -%}
     {%- set ns.effort = 'max' -%}
@@ -217,3 +222,6 @@
         {{- raise_exception('Unsupported Mistral 5 message role') -}}
     {%- endif -%}
 {%- endfor -%}
+{%- if add_generation_prompt is defined and add_generation_prompt and not (continue_final_message is defined and continue_final_message) and ns.no_think -%}
+    {{- '[THINK][/THINK]' -}}
+{%- endif -%}

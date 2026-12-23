@@ -441,7 +441,7 @@ void test_prompt() {
                    tokens_of("<s>" + kMathTools +
                              R"([MODEL_SETTINGS]{"json_schema": {"anyOf": [{"type": "object"}, )"
                              R"({"type": "array"}]}, "reasoning_effort": "low"}[/MODEL_SETTINGS])"
-                             "[INST]a[/INST]{}</s>[INST]b[/INST]"),
+                             "[INST]a[/INST]{}</s>[INST]b[/INST][THINK][/THINK]"),
                "JSON object in the model settings: " + decoded(ids));
     }
     {
@@ -468,18 +468,63 @@ void test_prompt() {
                "chat_template_kwargs cannot set response_format");
     }
     for (const bool read : {false, true}) {
+        for (const bool by_effort : {false, true}) {
+            ninfer::PromptInput input;
+            input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+            input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+            if (by_effort) {
+                input.options.reasoning_effort = ninfer::ReasoningEffort::None;
+            } else {
+                input.options.enable_thinking = false;
+            }
+            input.options.open_answer = read;
+            const auto prompt         = frontend.prepare(std::move(input));
+            const auto ids            = prompt.token_ids();
+            expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
+                       tokens_of("<s>" + kLow + "[INST]a[/INST][THINK][/THINK]"),
+                   "disabled thinking chat and answer read: " + decoded(ids));
+            expect(!prompt.summary().model_opens_reasoning && !prompt.summary().starts_in_reasoning,
+                   "disabled thinking closes the empty reasoning block");
+        }
+    }
+    {
+        // Explicit low effort still lets the model open a thought; only disabled thinking forces
+        // the closed empty block.
         ninfer::PromptInput input;
         input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
-        input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
-        input.options.enable_thinking = false;
-        input.options.open_answer     = read;
-        const auto prompt             = frontend.prepare(std::move(input));
-        const auto ids                = prompt.token_ids();
+        input.options.continuation     = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.reasoning_effort = ninfer::ReasoningEffort::Low;
+        const auto prompt              = frontend.prepare(std::move(input));
+        const auto ids                 = prompt.token_ids();
         expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
-                   tokens_of("<s>" + kLow + "[INST]a[/INST]" + (read ? "[THINK][/THINK]" : "")),
-               "low effort chat and answer read: " + decoded(ids));
-        expect(prompt.summary().model_opens_reasoning == !read,
-               "only ordinary low effort chat can open reasoning");
+                   tokens_of("<s>" + kLow + "[INST]a[/INST]"),
+               "explicit low effort chat: " + decoded(ids));
+        expect(prompt.summary().model_opens_reasoning && !prompt.summary().starts_in_reasoning,
+               "explicit low effort lets the model open reasoning");
+    }
+    {
+        // An artifact with an older embedded template gets the same closed empty block from the
+        // renderer, and the chat_template_kwargs spelling disables thinking as well.
+        const auto legacy = fi::CompiledChatTemplate::resolve(
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]"
+            "[INST]{{ messages[0]['content'] }}[/INST]");
+        const std::vector<fi::ChatMessage> messages{
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("a")}}};
+        for (const bool kwargs : {false, true}) {
+            fi::ChatRenderOptions options;
+            options.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
+            if (kwargs) {
+                options.chat_template_kwargs_json = R"({"reasoning_effort":"none"})";
+            } else {
+                options.enable_thinking = false;
+            }
+            const auto rendered = legacy.render(messages, options);
+            expect(rendered.text ==
+                       "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]"
+                       "[INST]a[/INST][THINK][/THINK]" &&
+                       !rendered.model_opens_reasoning && !rendered.starts_in_reasoning,
+                   "older embedded template closes the empty reasoning block: " + rendered.text);
+        }
     }
     {
         // chat-v15-prefixed-final: a final assistant message the model continues has no </s>.
@@ -504,7 +549,7 @@ void test_prompt() {
         std::string forced             = expected;
         forced.replace(forced.find(kHigh), kHigh.size(), kLow);
         expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
-                   tokens_of(forced + "[TOOL_CALLS]math_interpreter[ARGS]"),
+                   tokens_of(forced + "[THINK][/THINK][TOOL_CALLS]math_interpreter[ARGS]"),
                "forced call opener: " + decoded(ids));
         expect(!prompt.summary().model_opens_reasoning,
                "the model does not open reasoning inside a forced call");
