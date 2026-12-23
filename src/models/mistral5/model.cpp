@@ -333,17 +333,48 @@ ShareCandidates dense_share_candidates_as(const artifact::Reader& reader) {
     return out;
 }
 
+bool streamed_vision_block_binding(std::string_view name) {
+    constexpr std::string_view prefix = "vision/vision_encoder/transformer/layers/";
+    if (!name.starts_with(prefix)) { return false; }
+    const auto layer = name.substr(prefix.size());
+    const auto slash = layer.find('/');
+    if (slash == std::string_view::npos) { return false; }
+    const auto field = layer.substr(slash + 1);
+    return field == "attention/wq/weight" || field == "attention/wk/weight" ||
+           field == "attention/wv/weight" || field == "attention/wo/weight" ||
+           field == "feed_forward/w1/weight" || field == "feed_forward/w3/weight" ||
+           field == "feed_forward/w2/weight";
+}
+
+bool rank0_device_binding(std::string_view name, bool mtp, bool draft_head, bool vision,
+                          bool stream_vision, bool host_embedding) {
+    if (name.find("/experts/w1") != std::string_view::npos ||
+        name.find("/experts/w2") != std::string_view::npos) {
+        return false;
+    }
+    if (name.starts_with("mtp/")) { return mtp; }
+    if (name.starts_with("vision/")) {
+        return vision && !(stream_vision && streamed_vision_block_binding(name));
+    }
+    if (name == "proposal/head") { return mtp && draft_head; }
+    if (name.starts_with("text/")) {
+        return name != "text/tok_embeddings/weight" || !host_embedding;
+    }
+    return false;
+}
+
 template <class G>
 std::vector<std::uint64_t> dense_weight_bytes_as(const artifact::Reader& reader,
-                                                 std::span<const TensorShare> shares) {
+                                                 std::span<const TensorShare> shares, bool mtp,
+                                                 bool draft_head, bool vision, bool stream_vision,
+                                                 bool host_embedding) {
     std::vector<std::uint64_t> bytes(shares.size(), 0);
     if (shares.empty()) { return bytes; }
-    // Rank 0's whole stored objects: every non-expert parameter of the artifact, each object
-    // counted once even when bound to several pieces.
+    // Rank 0's whole device-resident objects under the load's flags: each object counted once
+    // even when bound to several pieces.
     std::unordered_set<std::size_t> counted;
     for (const auto& [name, binding] : reader.directory().bindings) {
-        if (name.find("/experts/w1") != std::string::npos ||
-            name.find("/experts/w2") != std::string::npos) {
+        if (!rank0_device_binding(name, mtp, draft_head, vision, stream_vision, host_embedding)) {
             continue;
         }
         for (const auto& part : binding.parts) {
@@ -553,7 +584,8 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                                           " needs a contiguous weight at the start of its object");
         }
         const auto object = ref.binding.parts.front().object;
-        if (dense_ranks && name.find("/experts/w1") == std::string::npos &&
+        if (dense_ranks && where == artifact::Residency::Device &&
+            name.find("/experts/w1") == std::string::npos &&
             name.find("/experts/w2") == std::string::npos) {
             add_rank_bytes(0, object, reader.geometry(object).bytes);
         }
@@ -1056,14 +1088,22 @@ bool dense_parallel_devices_compatible(const DeviceContext& device, std::string*
 }
 
 std::vector<std::uint64_t> dense_weight_bytes(const artifact::Reader& reader,
-                                              std::span<const TensorShare> shares) {
+                                              std::span<const TensorShare> shares, bool mtp,
+                                              bool draft_head, bool vision, bool stream_vision,
+                                              bool host_embedding) {
     const auto& c = reader.directory().component("text").config;
     if (!c.contains("dim")) {
         throw artifact::ArtifactError(
             "Mistral 5 dense tensor parallelism: the text config has no hidden size");
     }
-    if (c.at("dim") == Nano::hidden) { return dense_weight_bytes_as<Nano>(reader, shares); }
-    if (c.at("dim") == Flash::hidden) { return dense_weight_bytes_as<Flash>(reader, shares); }
+    if (c.at("dim") == Nano::hidden) {
+        return dense_weight_bytes_as<Nano>(reader, shares, mtp, draft_head, vision, stream_vision,
+                                           host_embedding);
+    }
+    if (c.at("dim") == Flash::hidden) {
+        return dense_weight_bytes_as<Flash>(reader, shares, mtp, draft_head, vision, stream_vision,
+                                            host_embedding);
+    }
     throw artifact::ArtifactError(
         "Mistral 5 dense tensor parallelism: unrecognized text hidden size");
 }
