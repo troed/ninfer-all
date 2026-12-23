@@ -64,9 +64,15 @@ struct Options {
     bool fast_prefill{};
     // The LoRA adapters each sequence may run at its own scales (set_lora); none without --lora.
     std::shared_ptr<const Lora> lora;
-    // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
+    // The device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // attention rows (0: none; --kv-page-budget). It takes the place of growing caches.
     std::uint64_t kv_page_budget_bytes{};
+    // Dense tensor parallelism's exchange transport (TensorParallelExchangeOptions::transport): Auto
+    // measures the allowed routes, others choose one.
+    TensorParallelTransport tensor_transport = TensorParallelTransport::Auto;
+    // False runs the whole-rank-0 path on a dense-loaded model (tests and reference); not exposed on
+    // the CLI.
+    bool dense_parallel = true;
 };
 
 struct Memory {
@@ -107,6 +113,9 @@ public:
     const Options& options() const;
     Memory memory() const;
     Memory rank_memory(std::size_t rank) const;
+    // Empty without dense tensor parallelism; otherwise the dense exchange's bands and every
+    // peer's link transports.
+    std::string tensor_parallel_routes() const;
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;

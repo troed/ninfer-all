@@ -100,6 +100,29 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 uses NoPE with 1 to 1048576 positions");
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
+    if (options.tensor_parallel) {
+        if (options.fast_prefill) {
+            throw std::invalid_argument(
+                "Mistral 5 does not support --fast-prefill with --tensor-parallel");
+        }
+        if (options.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32) {
+            throw std::invalid_argument(
+                "Mistral 5 --tensor-parallel runs prompt exchanges in FP32 partials "
+                "(--tensor-parallel-prompt-partials fp32)");
+        }
+        if (form == models::mistral5::KvForm::Index) {
+            throw std::invalid_argument(
+                "Mistral 5 does not support sealed KV (sk4v4/sk4v2/sk2v2) with --tensor-parallel");
+        }
+        if (options.kv_page_budget_mib != 0) {
+            throw std::invalid_argument(
+                "Mistral 5 does not support --kv-page-budget with --tensor-parallel");
+        }
+        std::string why;
+        if (!models::mistral5::dense_parallel_devices_compatible(device, &why)) {
+            throw std::invalid_argument(why);
+        }
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument(
@@ -131,6 +154,16 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const bool stream_vision =
         options.enable_vision && options.vision_residency == VisionResidency::Overlay;
     const bool host_embedding = options.embedding_residency == EmbeddingResidency::Host;
+    // Dense tensor parallelism's shares: --tensor-split, or each rank's copy bandwidth.
+    std::vector<double> dense_split;
+    if (options.tensor_parallel) {
+        dense_split = options.tensor_split;
+        if (dense_split.empty()) { dense_split = rank_copy_bandwidth(device); }
+        if (dense_split.size() != device.size() || device.size() < 2) {
+            throw std::invalid_argument(
+                "Mistral 5 --tensor-parallel needs one split weight per device, two or more");
+        }
+    }
     // Expert parallelism with the experts on the devices: each device's share, by --tensor-split
     // or by speed within its free memory, and with a hot placement the routing profile that deals
     // each layer's experts by their routes.
@@ -139,6 +172,26 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     if (options.tensor_parallel && options.expert_residency == ExpertResidency::Device) {
         split = options.tensor_split;
         if (split.empty()) {
+            const auto& config = reader.directory().component("text").config;
+            const auto candidates = models::mistral5::dense_share_candidates(reader);
+            std::vector<models::mistral5::TensorShare> shares;
+            if (config.at("dim") == models::mistral5::Nano::hidden) {
+                shares = models::mistral5::plan_tensor_shares<models::mistral5::Nano>(
+                    candidates, dense_split);
+            } else if (config.at("dim") == models::mistral5::Flash::hidden) {
+                shares = models::mistral5::plan_tensor_shares<models::mistral5::Flash>(
+                    candidates, dense_split);
+            } else {
+                throw artifact::ArtifactError(
+                    "Mistral 5 dense tensor parallelism: unrecognized text hidden size");
+            }
+            const auto dense_bytes = models::mistral5::dense_weight_bytes(
+                reader, shares, mtp, draft_head, options.enable_vision, stream_vision,
+                host_embedding);
+            auto free = rank_free_bytes(device);
+            for (std::size_t r = 0; r < free.size(); ++r) {
+                free[r] = free[r] > dense_bytes.at(r) ? free[r] - dense_bytes.at(r) : 0;
+            }
             split = models::default_expert_split(
                 reader,
                 [&](std::string_view name) {
@@ -150,7 +203,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                 [](std::string_view name) {
                     return name.ends_with("/experts/w1") || name.ends_with("/experts/w2");
                 },
-                rank_free_bytes(device), rank_copy_bandwidth(device));
+                free, rank_copy_bandwidth(device));
         }
         if (hot) {
             const std::string layout =
@@ -167,7 +220,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                        .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
                        .locked_after_bytes = hybrid.locked_bytes},
                       mtp, draft_head, options.enable_vision, stream_vision, host_embedding,
-                      device, &options.startup_observer, split, counts);
+                      device, &options.startup_observer, split, counts, dense_split);
     device.synchronize();
     materialize.complete();
     // --lora: the adapters' directions for the executor, and what the frontend resolves a
@@ -231,6 +284,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.disk               = {hybrid.mirror, hybrid.direct};
     run.expert_parallel    = options.tensor_parallel;
     run.expert_split       = options.tensor_split;
+    run.tensor_transport   = options.tensor_parallel_transport;
     run.embeddings = models::qwen3_5::VisionEmbeddings(instance->frontend.vision_embedding_cache(),
                                                        options);
     run.expert_route_bias  = hybrid.route_bias;
@@ -292,6 +346,40 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const auto step              = instance->executor->prompt_step();
     const std::string spans =
         step > run.prefill_chunk ? " layer by layer in spans of " + std::to_string(step) : "";
+    if (options.tensor_parallel && model->shares.size() > 1) {
+        std::string gdn, query, shared_rows, dense_rows, head_rows;
+        for (const auto& share : model->shares) {
+            const auto append = [](std::string& out, int width) {
+                if (!out.empty()) { out += "/"; }
+                out += std::to_string(width);
+            };
+            append(gdn, share.gdn_end - share.gdn_begin);
+            append(query, share.query_end - share.query_begin);
+            append(shared_rows, share.shared_end - share.shared_begin);
+            append(dense_rows, share.dense_end - share.dense_begin);
+            append(head_rows, share.head_end - share.head_begin);
+        }
+        const std::string routes = instance->executor->tensor_parallel_routes();
+        const std::string message =
+            "Mistral 5: dense tensor parallelism, " + std::to_string(model->shares.size()) +
+            " ranks, GDN heads " + gdn + ", query heads " + query + ", shared rows " +
+            shared_rows + ", dense rows " + dense_rows + ", head rows " + head_rows +
+            ", routes " + routes;
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
+                           message.c_str());
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            const auto rank = instance->executor->rank_memory(r);
+            const double weights =
+                r < model->rank_bytes.size() ? double(model->rank_weight_bytes(r)) / 1048576 : 0.0;
+            publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Info,
+                "Mistral 5: rank %zu dense weights %.0f MiB, state %.0f MiB, workspace %.0f MiB, "
+                "expert cache %.0f MiB",
+                r, weights, double(rank.kv_bytes) / 1048576,
+                double(rank.workspace_bytes) / 1048576,
+                double(rank.experts.cache_bytes) / 1048576);
+        }
+    }
     publish_diagnostic(
         options.diagnostic_observer, DiagnosticLevel::Info,
         "Mistral 5, %u sequences, %u prompt rows%s, %.0f MiB state%s, %.0f MiB expert cache",
