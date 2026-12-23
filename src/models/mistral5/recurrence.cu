@@ -32,6 +32,15 @@ __global__ void boundary_kernel(const B* x, const B* past, B* edges, int n) {
     for (int i = threadIdx.x; i < Dim / 2; i += blockDim.x) { to[i] = from[i]; }
 }
 
+// boundary_kernel for a runtime channel count (a rank's local head slice).
+__global__ void boundary_kernel_dyn(const B* x, const B* past, B* edges, int n, int dim) {
+    const int begin = min(int(blockIdx.x) * kSegment, n), row = begin - 3 + int(blockIdx.y);
+    const auto* from =
+        reinterpret_cast<const unsigned*>(row < 0 ? past + (row + 3) * dim : x + row * dim);
+    auto* to = reinterpret_cast<unsigned*>(edges + (3 * blockIdx.x + blockIdx.y) * dim);
+    for (int i = threadIdx.x; i < dim / 2; i += blockDim.x) { to[i] = from[i]; }
+}
+
 // Block (c, s): 512 channels of segment s, eight tokens of raw rows read ahead of their outputs.
 template <int Dim>
 __global__ void segment_kernel(B* x, Weight weights, const B* edges, B* past, int n) {
@@ -72,6 +81,46 @@ __global__ void segment_kernel(B* x, Weight weights, const B* edges, B* past, in
     }
 }
 
+// segment_kernel for a runtime channel count (a rank's local head slice).
+__global__ void segment_kernel_dyn(B* x, Weight weights, const B* edges, B* past, int n,
+                                   int dim) {
+    constexpr int kAhead = 8;
+    const int pair = blockIdx.x * 256 + threadIdx.x, segment = blockIdx.y;
+    if (pair >= dim / 2) { return; }
+    const int first = segment * kSegment, last = min(n, first + kSegment);
+    const auto* edge = reinterpret_cast<const unsigned*>(edges) + pair;
+    float2 w[4], u[3];
+    const uint4 bits = static_cast<const uint4*>(weights)[pair]; // channel 2 pair, then 2 pair + 1
+    const float2 a = pair_of(bits.x), b = pair_of(bits.y), c = pair_of(bits.z), d = pair_of(bits.w);
+    w[0] = {a.x, c.x}, w[1] = {a.y, c.y}, w[2] = {b.x, d.x}, w[3] = {b.y, d.y};
+#pragma unroll
+    for (int i = 0; i < 3; ++i) { u[i] = pair_of(edge[(3 * segment + i) * (dim / 2)]); }
+    auto* rows = reinterpret_cast<unsigned*>(x) + pair;
+    for (int t = first; t < last; t += kAhead) {
+        unsigned raw[kAhead];
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i) {
+            raw[i] = t + i < last ? rows[std::int64_t(t + i) * (dim / 2)] : 0;
+        }
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i) {
+            const float2 z = pair_of(raw[i]);
+            const float p  = w[0].x * u[0].x + w[1].x * u[1].x + w[2].x * u[2].x + w[3].x * z.x;
+            const float q  = w[0].y * u[0].y + w[1].y * u[1].y + w[2].y * u[2].y + w[3].y * z.y;
+            if (t + i < last) {
+                rows[std::int64_t(t + i) * (dim / 2)] = pack(p * sigmoid(p), q * sigmoid(q));
+            }
+            u[0] = u[1], u[1] = u[2], u[2] = z;
+        }
+    }
+    if (last == n) {
+        const int end = (n + kSegment - 1) / kSegment;
+        auto* out     = reinterpret_cast<unsigned*>(past) + pair;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) { out[i * (dim / 2)] = edge[(3 * end + i) * (dim / 2)]; }
+    }
+}
+
 // A token's decay, sigmoid gates and inverse key norms, the inner products of its normalized
 // keys and its query's output factor: warp (token, head), four keys a lane.
 struct Record {
@@ -80,10 +129,11 @@ struct Record {
 static_assert(sizeof(Record) == 48);
 
 template <class G>
-__global__ void record_kernel(Delta d, Weight a_log, Weight dt, Record* records, int n) {
+__global__ void record_kernel(Delta d, Weight a_log, Weight dt, Record* records, int n,
+                              int heads) {
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
-    if (w >= n * G::heads) { return; }
-    const int h = w % G::heads;
+    if (w >= n * heads) { return; }
+    const int h = w % heads;
     float k[3][4], q[4], sums[7] = {};
 #pragma unroll
     for (int r = 0; r < 3; ++r) {
@@ -131,8 +181,8 @@ struct Stage {
 
 template <class G, int Rows>
 __global__ void __launch_bounds__(Rows* kLanes)
-    scan_kernel(Delta d, const Record* records, float* state, int n) {
-    constexpr int heads = G::heads, kThreads = Rows * kLanes, kTargets = Rows / 8;
+    scan_kernel(Delta d, const Record* records, float* state, int n, int heads) {
+    constexpr int kThreads = Rows * kLanes, kTargets = Rows / 8;
     constexpr int kUnits = 3 * key / 8 + key / 8 + 3 * kTargets + sizeof(Record) / 16; // 16 bytes
     constexpr int kLoads = (kStage * kUnits + kThreads - 1) / kThreads;
     static_assert(Rows % 8 == 0 && sizeof(Stage<Rows>) * 2 <= 48 * 1024);
@@ -285,41 +335,75 @@ B* convolve(B* x, Weight weights, B* past, B* edges, int n, cudaStream_t stream)
     return edges + std::int64_t(3 * (segments + 1)) * Dim;
 }
 
+B* convolve_dyn(B* x, Weight weights, B* past, B* edges, int n, int dim, cudaStream_t stream) {
+    const int segments = (n + kSegment - 1) / kSegment;
+    boundary_kernel_dyn<<<dim3(segments + 1, 3), 256, 0, stream>>>(x, past, edges, n, dim);
+    segment_kernel_dyn<<<dim3((dim / 2 + 255) / 256, segments), 256, 0, stream>>>(
+        x, weights, edges, past, n, dim);
+    return edges + std::int64_t(3 * (segments + 1)) * dim;
+}
+
 } // namespace
 
 template <class G>
-std::size_t span_workspace_bytes(int n) {
+std::size_t range_workspace_bytes(int n, int heads) {
     const std::size_t segments = (n + kSegment - 1) / kSegment;
-    return 256 + std::max(std::size_t(history<G>) * (segments + 1) * sizeof(B),
-                          std::size_t(n) * G::heads * sizeof(Record));
+    return 256 + std::max(std::size_t(range_history<G>(heads)) * (segments + 1) * sizeof(B),
+                          std::size_t(n) * heads * sizeof(Record));
+}
+
+template <class G>
+void delta_spans_range(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n,
+                       int heads, cudaStream_t stream) {
+    const int q = heads * key, k = 3 * q, v = 3 * heads * value;
+    const auto base = (reinterpret_cast<std::uintptr_t>(workspace) + 255) / 256 * 256;
+    B* edges        = reinterpret_cast<B*>(base);
+    if (heads == G::heads) {
+        constexpr int full_q = G::heads * key, full_k = 3 * full_q,
+                      full_v = 3 * G::heads * value;
+        edges = convolve<full_q>(d.q, l.q_conv, conv, edges, n, stream);
+        edges = convolve<full_k>(d.k, l.k_conv, conv + 3 * full_q, edges, n, stream);
+        (void)convolve<full_v>(d.v, l.v_conv, conv + 3 * (full_q + full_k), edges, n, stream);
+    } else {
+        edges = convolve_dyn(d.q, l.q_conv, conv, edges, n, q, stream);
+        edges = convolve_dyn(d.k, l.k_conv, conv + 3 * q, edges, n, k, stream);
+        (void)convolve_dyn(d.v, l.v_conv, conv + 3 * (q + k), edges, n, v, stream);
+    }
+    auto* records = reinterpret_cast<Record*>(base);
+    record_kernel<G><<<(n * heads + 7) / 8, 256, 0, stream>>>(d, l.a_log, l.dt, records, n,
+                                                               heads);
+    // 16 rows a block while those blocks fit on the SMs at once; 32 when they would not, which
+    // halves what the blocks stage.
+    const int sms = ops::detail::current_device_multiprocessors(80);
+    if (heads * (value / 16) <= sms) {
+        scan_kernel<G, 16>
+            <<<dim3(heads, value / 16), 16 * kLanes, 0, stream>>>(d, records, state, n, heads);
+    } else {
+        scan_kernel<G, 32>
+            <<<dim3(heads, value / 32), 32 * kLanes, 0, stream>>>(d, records, state, n, heads);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G>
+std::size_t span_workspace_bytes(int n) {
+    return range_workspace_bytes<G>(n, G::heads);
 }
 
 template <class G>
 void delta_spans(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n,
                  cudaStream_t stream) {
-    constexpr int q = G::heads * key, k = 3 * q, v = 3 * G::heads * value;
-    const auto base = (reinterpret_cast<std::uintptr_t>(workspace) + 255) / 256 * 256;
-    B* edges        = reinterpret_cast<B*>(base);
-    edges           = convolve<q>(d.q, l.q_conv, conv, edges, n, stream);
-    edges           = convolve<k>(d.k, l.k_conv, conv + 3 * q, edges, n, stream);
-    (void)convolve<v>(d.v, l.v_conv, conv + 3 * (q + k), edges, n, stream);
-    auto* records = reinterpret_cast<Record*>(base);
-    record_kernel<G><<<(n * G::heads + 7) / 8, 256, 0, stream>>>(d, l.a_log, l.dt, records, n);
-    // 16 rows a block while those blocks fit on the SMs at once; 32 when they would not, which
-    // halves what the blocks stage.
-    const int sms = ops::detail::current_device_multiprocessors(80);
-    if (G::heads * (value / 16) <= sms) {
-        scan_kernel<G, 16>
-            <<<dim3(G::heads, value / 16), 16 * kLanes, 0, stream>>>(d, records, state, n);
-    } else {
-        scan_kernel<G, 32>
-            <<<dim3(G::heads, value / 32), 32 * kLanes, 0, stream>>>(d, records, state, n);
-    }
-    CUDA_CHECK(cudaGetLastError());
+    delta_spans_range<G>(l, d, conv, state, workspace, n, G::heads, stream);
 }
 
+template std::size_t range_workspace_bytes<Nano>(int, int);
+template std::size_t range_workspace_bytes<Flash>(int, int);
 template std::size_t span_workspace_bytes<Nano>(int);
 template std::size_t span_workspace_bytes<Flash>(int);
+template void delta_spans_range<Nano>(const Layer&, Delta, B*, float*, void*, int, int,
+                                      cudaStream_t);
+template void delta_spans_range<Flash>(const Layer&, Delta, B*, float*, void*, int, int,
+                                       cudaStream_t);
 template void delta_spans<Nano>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
 template void delta_spans<Flash>(const Layer&, Delta, B*, float*, void*, int, cudaStream_t);
 
