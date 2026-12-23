@@ -1,5 +1,6 @@
-// The sparse attention of a prompt chunk: G::query_heads query heads a token (16 or 32) over one key
-// and value head, on the 2048 positions its G::index_heads index heads (4 or 8) score highest.
+// The sparse attention of a prompt chunk: G::query_heads query heads a token (16 or 32), or a
+// call's local range of them, over one key and value head, on the 2048 positions its G::index_heads
+// index heads (4 or 8) score highest.
 #include "models/mistral5/kv_rows.cuh"
 
 #include "core/device_launch.h"
@@ -804,7 +805,7 @@ __global__ void __launch_bounds__(128, 2)
     attention_tc_kernel(Attention a, const void* __restrict__ cache, const int* position,
                         float* __restrict__ parts) {
 #if !defined(NINFER_PRE_SM80_DEVICE)
-    constexpr int QH       = G::query_heads;
+    const int QH           = a.query_heads ? a.query_heads : G::query_heads;
     constexpr bool Fp8     = F != KvForm::Bf16;
     constexpr RowLayout L  = row_layout(F);
     constexpr Coding KC = key_coding(F), VC = value_coding(F);
@@ -815,6 +816,7 @@ __global__ void __launch_bounds__(128, 2)
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, tq = lane & 3, end = *position + t + 1;
     const int head0 = QH * t + 16 * int(blockIdx.z); // the block's first query row
+    const int live_rows = min(16, QH - 16 * int(blockIdx.z));
     const int count = min(end, index_top), tiles_n = (count + kTile - 1) / kTile;
     const int begin = blockIdx.y * tiles_n / gridDim.y,
               last  = (blockIdx.y + 1) * tiles_n / gridDim.y;
@@ -893,22 +895,26 @@ __global__ void __launch_bounds__(128, 2)
         // The rk formats' keys are H k / 8: each 128 of the query turns by H / 16, in BF16.
 #    pragma unroll
         for (int i = warp; i < 32; i += 4) {
-            const B* from = a.q + std::int64_t(head0 + i / 2) * 256 + 128 * (i % 2);
+            const int row        = i / 2;
+            const int source_row = row < live_rows ? row : 0;
+            const B* from =
+                a.q + std::int64_t(head0 + source_row) * 256 + 128 * (i % 2);
             float x[4];
 #    pragma unroll
             for (int r = 0; r < 4; ++r) { x[r] = get(from, lane + 32 * r); }
             ops::kv_row::hadamard128(x, lane);
 #    pragma unroll
             for (int r = 0; r < 4; ++r) {
-                queries[i / 2][128 * (i % 2) + lane + 32 * r] =
+                queries[row][128 * (i % 2) + lane + 32 * r] =
                     __float2bfloat16_rn(x[r] * ops::kv128::kRotatedQueryScale);
             }
         }
     } else {
 #    pragma unroll
         for (int row = warp; row < 16; row += 4) {
-            *reinterpret_cast<uint4*>(&queries[row][8 * lane]) =
-                *reinterpret_cast<const uint4*>(a.q + std::int64_t(head0 + row) * 256 + 8 * lane);
+            const int source_row = row < live_rows ? row : 0;
+            *reinterpret_cast<uint4*>(&queries[row][8 * lane]) = *reinterpret_cast<const uint4*>(
+                a.q + std::int64_t(head0 + source_row) * 256 + 8 * lane);
         }
     }
     if constexpr (Fp8) { put(0); }
@@ -1027,19 +1033,23 @@ __global__ void __launch_bounds__(128, 2)
         float total = 0.f;
 #    pragma unroll
         for (int w = 0; w < 4; ++w) { total += sums[w][g + 8 * r]; }
+        const int head_local = 16 * int(blockIdx.z) + g + 8 * r;
         if (gridDim.y > 1) {
-            float* out = parts + ((t * gridDim.y + blockIdx.y) * QH + head0 - QH * t + g + 8 * r) *
-                                     kPart;
-            if (!warp && !tq) { out[256] = high[r], out[257] = total; }
+            if (head_local < QH) {
+                float* out =
+                    parts + ((t * int(gridDim.y) + int(blockIdx.y)) * QH + head_local) * kPart;
+                if (!warp && !tq) { out[256] = high[r], out[257] = total; }
 #    pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                out[64 * warp + 8 * j + 2 * tq]     = acc[j][2 * r];
-                out[64 * warp + 8 * j + 2 * tq + 1] = acc[j][2 * r + 1];
+                for (int j = 0; j < 8; ++j) {
+                    out[64 * warp + 8 * j + 2 * tq]     = acc[j][2 * r];
+                    out[64 * warp + 8 * j + 2 * tq + 1] = acc[j][2 * r + 1];
+                }
             }
             continue;
         }
+        if (head_local >= QH) { continue; }
         const float inv = 1.f / total;
-        B* out          = a.out + std::int64_t(head0 + g + 8 * r) * 256 + 64 * warp + 2 * tq;
+        B* out = a.out + (std::int64_t(t) * QH + head_local) * 256 + 64 * warp + 2 * tq;
 #    pragma unroll
         for (int j = 0; j < 8; ++j) {
             *reinterpret_cast<unsigned*>(out + 8 * j) =
@@ -1062,7 +1072,7 @@ __global__ void __launch_bounds__(128, 2)
     attention_f16_kernel(Attention a, const void* __restrict__ cache, const int* position,
                          float* __restrict__ parts) {
 #if defined(NINFER_SM75_DEVICE)
-    constexpr int QH      = G::query_heads;
+    const int QH          = a.query_heads ? a.query_heads : G::query_heads;
     constexpr RowLayout L = row_layout(KvForm::Exact);
     __shared__ __align__(16) __half queries[16][kPitch];
     __shared__ __align__(16) __half tile[kTile][kPitch]; // keys, then values
@@ -1073,6 +1083,7 @@ __global__ void __launch_bounds__(128, 2)
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, tq = lane & 3, end = *position + t + 1;
     const int head0 = QH * t + 16 * int(blockIdx.z); // the block's first query row
+    const int live_rows = min(16, QH - 16 * int(blockIdx.z));
     const int count = min(end, index_top), tiles_n = (count + kTile - 1) / kTile;
     const int begin = blockIdx.y * tiles_n / gridDim.y,
               last  = (blockIdx.y + 1) * tiles_n / gridDim.y;
@@ -1132,7 +1143,8 @@ __global__ void __launch_bounds__(128, 2)
     {
         // Eight threads a query row, 32 values each.
         const int row = tid >> 3, s = tid & 7;
-        const B* from = a.q + std::int64_t(head0 + row) * 256 + 32 * s;
+        const int source_row = row < live_rows ? row : 0;
+        const B* from        = a.q + std::int64_t(head0 + source_row) * 256 + 32 * s;
         uint4 v[4];
         unsigned high = 0;
 #    pragma unroll
@@ -1305,19 +1317,23 @@ __global__ void __launch_bounds__(128, 2)
         float total = 0.f;
 #    pragma unroll
         for (int w = 0; w < 4; ++w) { total += sums[w][g + 8 * r]; }
+        const int head_local = 16 * int(blockIdx.z) + g + 8 * r;
         if (gridDim.y > 1) {
-            float* out = parts + ((t * gridDim.y + blockIdx.y) * QH + head0 - QH * t + g + 8 * r) *
-                                     kPart;
-            if (!warp && !tq) { out[256] = high[r], out[257] = total; }
+            if (head_local < QH) {
+                float* out =
+                    parts + ((t * int(gridDim.y) + int(blockIdx.y)) * QH + head_local) * kPart;
+                if (!warp && !tq) { out[256] = high[r], out[257] = total; }
 #    pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                out[64 * warp + 8 * j + 2 * tq]     = acc[j][2 * r];
-                out[64 * warp + 8 * j + 2 * tq + 1] = acc[j][2 * r + 1];
+                for (int j = 0; j < 8; ++j) {
+                    out[64 * warp + 8 * j + 2 * tq]     = acc[j][2 * r];
+                    out[64 * warp + 8 * j + 2 * tq + 1] = acc[j][2 * r + 1];
+                }
             }
             continue;
         }
+        if (head_local >= QH) { continue; }
         const float inv = 1.f / total;
-        B* out          = a.out + std::int64_t(head0 + g + 8 * r) * 256 + 64 * warp + 2 * tq;
+        B* out = a.out + (std::int64_t(t) * QH + head_local) * 256 + 64 * warp + 2 * tq;
 #    pragma unroll
         for (int j = 0; j < 8; ++j) {
             *reinterpret_cast<unsigned*>(out + 8 * j) =
@@ -1339,7 +1355,7 @@ __global__ void __launch_bounds__(128)
     attention_hmma_kernel(Attention a, const void* __restrict__ cache, const int* position,
                           float* __restrict__ parts) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-    constexpr int QH      = G::query_heads;
+    const int QH          = a.query_heads ? a.query_heads : G::query_heads;
     constexpr int VP      = 256 + 16; // the tile's pitch: consecutive rows 8 banks apart
     constexpr RowLayout L = row_layout(KvForm::Exact);
     __shared__ __align__(16) __half queries[16][kPitch];
@@ -1355,6 +1371,7 @@ __global__ void __launch_bounds__(128)
     const int crow = 8 * (qp & 1) + (lane & 1) + 4 * hl;
     const int end   = *position + t + 1;
     const int head0 = QH * t + 16 * int(blockIdx.z); // the block's first query row
+    const int live_rows = min(16, QH - 16 * int(blockIdx.z));
     const int count = min(end, index_top), tiles_n = (count + kTile - 1) / kTile;
     const int begin = blockIdx.y * tiles_n / gridDim.y,
               last  = (blockIdx.y + 1) * tiles_n / gridDim.y;
@@ -1414,7 +1431,8 @@ __global__ void __launch_bounds__(128)
     {
         // Eight threads a query row, 32 values each.
         const int row = tid >> 3, s = tid & 7;
-        const B* from = a.q + std::int64_t(head0 + row) * 256 + 32 * s;
+        const int source_row = row < live_rows ? row : 0;
+        const B* from        = a.q + std::int64_t(head0 + source_row) * 256 + 32 * s;
         uint4 v[4];
         unsigned high = 0;
 #    pragma unroll
@@ -1578,23 +1596,27 @@ __global__ void __launch_bounds__(128)
         float total = 0.f;
 #    pragma unroll
         for (int w = 0; w < 4; ++w) { total += sums[w][crow + 2 * r]; }
-        const int dim = 64 * warp + 8 * half + (lane & 2);
+        const int head_local = 16 * int(blockIdx.z) + crow + 2 * r;
+        const int dim        = 64 * warp + 8 * half + (lane & 2);
         if (gridDim.y > 1) {
-            float* out = parts + ((t * gridDim.y + blockIdx.y) * QH + head0 - QH * t + crow +
-                                  2 * r) * kPart;
-            if (!warp && !(lane & 10)) { out[256] = high[r], out[257] = total; }
+            if (head_local < QH) {
+                float* out =
+                    parts + ((t * int(gridDim.y) + int(blockIdx.y)) * QH + head_local) * kPart;
+                if (!warp && !(lane & 10)) { out[256] = high[r], out[257] = total; }
 #    pragma unroll
-            for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < 4; ++j) {
 #    pragma unroll
-                for (int ii = 0; ii < 8; ii += 4) {
-                    out[dim + 16 * j + ii]     = acc[j][2 * r + ii];
-                    out[dim + 16 * j + ii + 1] = acc[j][2 * r + ii + 1];
+                    for (int ii = 0; ii < 8; ii += 4) {
+                        out[dim + 16 * j + ii]     = acc[j][2 * r + ii];
+                        out[dim + 16 * j + ii + 1] = acc[j][2 * r + ii + 1];
+                    }
                 }
             }
             continue;
         }
+        if (head_local >= QH) { continue; }
         const float inv = 1.f / total;
-        B* out          = a.out + std::int64_t(head0 + crow + 2 * r) * 256 + dim;
+        B* out = a.out + (std::int64_t(t) * QH + head_local) * 256 + dim;
 #    pragma unroll
         for (int j = 0; j < 4; ++j) {
 #    pragma unroll
@@ -1610,7 +1632,7 @@ __global__ void __launch_bounds__(128)
 // Block (token, head): the pieces' softmaxes as one.
 template <class G>
 __global__ void merge_kernel(Attention a, const float* parts, int pieces) {
-    constexpr int QH = G::query_heads;
+    const int QH = a.query_heads ? a.query_heads : G::query_heads;
     const int row = blockIdx.x * QH + blockIdx.y, tid = threadIdx.x;
     const auto part = [&](int p) {
         return parts + ((int(blockIdx.x) * pieces + p) * QH + int(blockIdx.y)) * kPart;
@@ -1719,10 +1741,16 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
     const bool f16  = f16_attention(a.form, n);
     const bool hmma = hmma_attention(a.form, n);
     if (!tensor_cores() && !f16 && !hmma) { return false; }
-    constexpr int groups = G::query_heads / 16;
-    const int sms        = int(ops::detail::current_device_multiprocessors(80));
-    int pieces           = 1;
-    while (pieces < attention_pieces && 2 * pieces * n * groups <= sms) { pieces *= 2; }
+    const int local          = a.query_heads ? a.query_heads : G::query_heads;
+    const int groups         = (local + 15) / 16;
+    // A local head range keeps the model's position-piece partition, so every head's
+    // reduction order is the one its full call uses.
+    constexpr int schedule_groups = G::query_heads / 16;
+    const int sms                 = int(ops::detail::current_device_multiprocessors(80));
+    int pieces                    = 1;
+    while (pieces < attention_pieces && 2 * pieces * n * schedule_groups <= sms) {
+        pieces *= 2;
+    }
     if (hmma) {
         attention_hmma_kernel<G>
             <<<dim3(n, pieces, groups), 128, 0, stream>>>(a, cache, position, parts);
@@ -1736,7 +1764,7 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
         });
     }
     if (pieces > 1) {
-        merge_kernel<G><<<dim3(n, G::query_heads), 256, 0, stream>>>(a, parts, pieces);
+        merge_kernel<G><<<dim3(n, local), 256, 0, stream>>>(a, parts, pieces);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -1744,7 +1772,8 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
 
 template <class G>
 void merge_pieces(Attention a, const float* parts, int n, int pieces, cudaStream_t stream) {
-    merge_kernel<G><<<dim3(n, G::query_heads), 256, 0, stream>>>(a, parts, pieces);
+    const int local = a.query_heads ? a.query_heads : G::query_heads;
+    merge_kernel<G><<<dim3(n, local), 256, 0, stream>>>(a, parts, pieces);
     CUDA_CHECK(cudaGetLastError());
 }
 

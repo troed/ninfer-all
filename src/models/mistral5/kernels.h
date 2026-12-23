@@ -209,8 +209,9 @@ struct Attention {
     B *q, *k, *v, *idx_q, *idx_k, *idx_weight, *out;
     unsigned* scores;
     int* top;
-    KvForm form   = KvForm::Exact; // the cache's rows
-    bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
+    KvForm form     = KvForm::Exact; // the cache's rows
+    bool round_kv   = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
+    int query_heads = 0;    // local query heads; 0 is G::query_heads
 };
 
 // The MTP cache for token t uses its embedding and the hidden row of t-1.
@@ -260,10 +261,13 @@ void select_positions(Attention a, const void* cache, const int* position, int l
                       cudaStream_t stream);
 // The attention on tensor cores; false on a card without those instructions, and on Turing for all
 // but E4M3 rows in calls of more than piece_tokens tokens. A call of a few tokens divides each
-// token's positions, `parts` holding attention_parts values a token.
+// token's positions, `parts` holding attention_parts_for(local query heads) values a token.
 inline constexpr int attention_pieces = 16;
+inline constexpr int attention_parts_for(int heads) {
+    return attention_pieces * heads * (256 + 2);
+}
 template <class G>
-inline constexpr int attention_parts = attention_pieces * G::query_heads * (256 + 2);
+inline constexpr int attention_parts = attention_parts_for(G::query_heads);
 template <class G>
 bool attend_tiles(Attention a, const void* cache, const int* position, float* parts, int n,
                   cudaStream_t stream);

@@ -566,11 +566,13 @@ constexpr int kHeads = 2;
 template <class G, KvForm F>
 __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void* cache,
                                                         const int* position, float* parts) {
-    constexpr int H = kHeads, QH = G::query_heads;
+    constexpr int H     = kHeads;
+    const int QH        = a.query_heads ? a.query_heads : G::query_heads;
+    const int head_sets = (QH + H - 1) / H;
     __shared__ float score[H][index_top]; // the turned queries, the weights, the warps' value sums
     __shared__ float warps[8][H];
     constexpr int row_bytes = row_layout(F).bytes;
-    const int t = blockIdx.x / (QH / H), head = blockIdx.x % (QH / H) * H, tid = threadIdx.x;
+    const int t = blockIdx.x / head_sets, head = blockIdx.x % head_sets * H, tid = threadIdx.x;
     const int lane = tid & 31, warp = tid / 32;
     const int end = *position + t + 1, count = min(end, index_top);
     const int span = index_top / int(gridDim.y), first = int(blockIdx.y) * span;
@@ -581,16 +583,18 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     if constexpr (rotated(F)) {
         float* turned = &score[0][0]; // [head][256]
         if (warp < 2 * H) {
+            const int slot = warp / 2;
+            const int qh   = head + (slot < QH - head ? slot : 0);
             float x[4];
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 x[r] = get(a.q,
-                           (t * QH + head + warp / 2) * 256 + 128 * (warp % 2) + lane + 32 * r);
+                           (std::int64_t(t) * QH + qh) * 256 + 128 * (warp % 2) + lane + 32 * r);
             }
             ops::kv_row::hadamard128(x, lane);
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                turned[256 * (warp / 2) + 128 * (warp % 2) + lane + 32 * r] =
+                turned[256 * slot + 128 * (warp % 2) + lane + 32 * r] =
                     x[r] * ops::kv128::kRotatedQueryScale;
             }
         }
@@ -604,9 +608,10 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     } else {
 #pragma unroll
         for (int h = 0; h < H; ++h) {
+            const int qh = head + (h < QH - head ? h : 0);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                q[h][i] = get(a.q, (t * QH + head + h) * 256 + 8 * lane + i);
+                q[h][i] = get(a.q, (std::int64_t(t) * QH + qh) * 256 + 8 * lane + i);
             }
         }
     }
@@ -678,6 +683,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     __syncthreads();
 #pragma unroll
     for (int h = 0; h < H; ++h) {
+        if (head + h >= QH) { continue; }
         float out = 0.f;
 #pragma unroll
         for (int w = 0; w < 8; ++w) { out += sums[(w * H + h) * 256 + tid]; }
@@ -1053,6 +1059,13 @@ template <class G>
 void attend_sealed(Attention a, void* index, const PagedKVLayerView& kv, const int* position,
                    int limit, int rows, SealedLists lists, WorkspaceArena& workspace, int n,
                    cudaStream_t stream) {
+    const int local       = a.query_heads ? a.query_heads : G::query_heads;
+    const int group       = local <= 16 ? local : 16;
+    const int head_groups = local / group;
+    if (group * head_groups != local) {
+        throw std::invalid_argument(
+            "mistral5 attend_sealed: local query heads must be at most 16 or a multiple of 16");
+    }
     store<G>(a, index, position, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
     if (limit > index_top) { select_positions<G>(a, index, position, limit, rows, n, stream); }
     lists_kernel<<<n, 256, 0, stream>>>(a, position, lists);
@@ -1082,8 +1095,8 @@ void attend_sealed(Attention a, void* index, const PagedKVLayerView& kv, const i
          .scale        = 1.f / 16.f,
          .tokens       = n,
          .kv_heads     = 1,
-         .group        = 16,
-         .head_groups  = G::query_heads / 16,
+         .group        = group,
+         .head_groups  = head_groups,
          .format       = ops::sealed::format_of(kv.storage, ops::sealed::ValueOrder::Runs)},
         std::span(&own, 1), workspace, a.out, {}, stream);
 }
@@ -1091,6 +1104,7 @@ void attend_sealed(Attention a, void* index, const PagedKVLayerView& kv, const i
 template <class G>
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream) {
+    const int local = a.query_heads ? a.query_heads : G::query_heads;
     store<G>(a, cache, position, n, a.idx_q ? 5 + G::index_heads : 5, 0, stream);
     if (limit > index_top) { select_positions<G>(a, cache, position, limit, rows, n, stream); }
     if (!attend_tiles<G>(a, cache, position, parts, n, stream)) {
@@ -1098,9 +1112,10 @@ void attend(Attention a, void* cache, const int* position, int limit, int rows, 
         // The same pieces at every such width keep a token's result the same with and without
         // drafts.
         const int pieces  = n <= piece_tokens ? attention_pieces : 1;
+        const int head_sets = (local + kHeads - 1) / kHeads;
         with_form(a.form, [&](auto form) {
-            attention_kernel<G, form()><<<dim3(n * (G::query_heads / kHeads), pieces), 256, 0,
-                                          stream>>>(a, cache, position, parts);
+            attention_kernel<G, form()><<<dim3(n * head_sets, pieces), 256, 0, stream>>>(
+                a, cache, position, parts);
         });
         if (pieces > 1) { merge_pieces<G>(a, parts, n, pieces, stream); }
     }

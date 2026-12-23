@@ -1390,10 +1390,125 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
     }
 }
 
+template <class G>
+std::vector<std::pair<int, int>> attention_head_splits() {
+    static_assert(G::query_heads == Nano::query_heads || G::query_heads == Flash::query_heads);
+    if constexpr (G::query_heads == Nano::query_heads) {
+        return {{0, 5}, {5, 5}, {10, 6}};
+    } else {
+        return {{0, 10}, {10, 10}, {20, 12}};
+    }
+}
+
+struct QuerySplitCheck {
+    k::Attention a{};
+    Array<unsigned char>* cache_values = nullptr;
+    Array<int>* top                    = nullptr;
+    Array<B>* iq                       = nullptr;
+    Array<B>* out                      = nullptr;
+    float* parts                       = nullptr;
+    const int* position                = nullptr;
+    int limit = 0, rows = 0, n = 0;
+    std::vector<unsigned char> initial_cache, full_cache;
+    std::vector<int> initial_top, full_top;
+    std::vector<B> initial_iq, full_query, full_out;
+    std::string label;
+};
+
+// A local query-head range equals the matching slice of the full call bit for bit, writes the
+// same cache and selection, and the full-count path equals the default query_heads=0 path.
+template <class G>
+void check_query_head_splits(QuerySplitCheck& c) {
+    constexpr int heads = G::query_heads;
+    auto restore       = [&] {
+        c.cache_values->host = c.initial_cache;
+        c.cache_values->upload();
+        c.top->host = c.initial_top;
+        c.top->upload();
+        c.iq->host = c.initial_iq;
+        c.iq->upload();
+    };
+    const auto fail = [&](int first, int count, const char* what) {
+        return std::string(G::name) + " " + c.label + " base=" +
+               std::to_string(c.limit - c.n) + " n=" + std::to_string(c.n) +
+               " split first=" + std::to_string(first) + " heads=" + std::to_string(count) +
+               ": " + what;
+    };
+    expect(c.a.query_heads == 0,
+           std::string(G::name) + " " + c.label + ": query_heads=0 is not the default");
+    restore();
+    std::fill(c.out->host.begin(), c.out->host.end(), B(0.f));
+    c.out->upload();
+    k::Attention full = c.a;
+    full.query_heads  = heads;
+    k::attend<G>(full, c.cache_values->p(), c.position, c.limit, c.rows, c.parts, c.n, nullptr);
+    c.cache_values->load();
+    c.top->load();
+    c.out->load();
+    expect(std::memcmp(c.cache_values->host.data(), c.full_cache.data(),
+                       c.full_cache.size()) == 0,
+           fail(0, heads, "query_heads=G cache differs from query_heads=0"));
+    expect(std::memcmp(c.top->host.data(), c.full_top.data(),
+                       c.full_top.size() * sizeof(int)) == 0,
+           fail(0, heads, "query_heads=G top differs from query_heads=0"));
+    expect(std::memcmp(c.out->host.data(), c.full_out.data(),
+                       c.full_out.size() * sizeof(B)) == 0,
+           fail(0, heads, "query_heads=G output differs from query_heads=0"));
+    int covered = 0;
+    for (const auto& [first, count] : attention_head_splits<G>()) {
+        expect(first == covered && count > 0 && first + count <= heads,
+               std::string(G::name) + " " + c.label + ": attention query-head split coverage");
+        covered = first + count;
+        restore();
+        Array<B> lq(std::size_t(c.n) * count * 256);
+        for (int t = 0; t < c.n; ++t) {
+            for (int h = 0; h < count; ++h) {
+                std::memcpy(&lq.host[(std::size_t(t) * count + h) * 256],
+                            &c.full_query[(std::size_t(t) * heads + first + h) * 256],
+                            256 * sizeof(B));
+            }
+        }
+        lq.upload();
+        Array<B> lout(std::size_t(c.n) * count * 256);
+        std::fill(lout.host.begin(), lout.host.end(), B(0.f));
+        lout.upload();
+        Array<float> lparts(std::size_t(c.n) * k::attention_parts_for(count));
+        std::fill(lparts.host.begin(), lparts.host.end(), 0.f);
+        lparts.upload();
+        k::Attention local = c.a;
+        local.q            = lq.p();
+        local.out          = lout.p();
+        local.query_heads  = count;
+        k::attend<G>(local, c.cache_values->p(), c.position, c.limit, c.rows, lparts.p(), c.n,
+                     nullptr);
+        c.cache_values->load();
+        c.top->load();
+        lout.load();
+        expect(std::memcmp(c.cache_values->host.data(), c.full_cache.data(),
+                           c.full_cache.size()) == 0,
+               fail(first, count, "local cache bytes differ from full"));
+        expect(std::memcmp(c.top->host.data(), c.full_top.data(),
+                           c.full_top.size() * sizeof(int)) == 0,
+               fail(first, count, "local top bytes differ from full"));
+        for (int t = 0; t < c.n; ++t) {
+            for (int h = 0; h < count; ++h) {
+                const B* local_row = &lout.host[(std::size_t(t) * count + h) * 256];
+                const B* full_row =
+                    &c.full_out[(std::size_t(t) * heads + first + h) * 256];
+                expect(std::memcmp(local_row, full_row, 256 * sizeof(B)) == 0,
+                       fail(first, count, "local output row differs from full slice"));
+            }
+        }
+    }
+    expect(covered == heads,
+           std::string(G::name) + " " + c.label + ": splits do not cover every query head");
+}
+
 // `fp8`: a target layer's E4M3 rows, else BF16 rows: a target layer's under --kv-dtype bf16
 // (`round_kv`), whose keys and values are rounded to E4M3, or the MTP layer's, whose are not.
+// `splits` also checks local query-head ranges byte for byte; `oracle` runs the FP64 check.
 template <class G>
-void attention(int base, int n, bool fp8, bool round_kv) {
+void attention(int base, int n, bool fp8, bool round_kv, bool splits = false, bool oracle = true) {
     constexpr int C = k::cache_width, H = G::index_heads, QW = G::query_heads * 256;
     const int end = base + n, rows = n < 16 ? n : 32, row = fp8 ? k::fp8_row : k::bf16_row;
     Array<int> pos(1), top(n * index_top);
@@ -1437,6 +1552,15 @@ void attention(int base, int n, bool fp8, bool round_kv) {
         }
     }
     cache.upload();
+    std::vector<unsigned char> initial_cache;
+    std::vector<int> initial_top;
+    std::vector<B> initial_iq;
+    if (splits) {
+        top.upload();
+        initial_cache = cache.host;
+        initial_top   = top.host;
+        initial_iq    = iq.host;
+    }
     k::Attention a{q.p(), keys.p(), v.p(), iq.p(), ik.p(), iw.p(), y.p(), scores.p(), top.p()};
     a.form     = fp8 ? KvForm::Exact : KvForm::Bf16;
     a.round_kv = round_kv;
@@ -1444,31 +1568,56 @@ void attention(int base, int n, bool fp8, bool round_kv) {
     top.load();
     y.load();
     cache.load();
-    std::vector<float> query(iq.host.begin(), iq.host.end());
-    round_fp8(query.data(), int(query.size()));
-    for (int t = 0; t < n; ++t) {
-        float* x = &cached[std::size_t(base + t) * C];
-        for (int i = 0; i < 256; ++i) { x[i] = float(keys[t * 256 + i]); }
-        for (int i = 0; i < 256; ++i) { x[256 + i] = float(v[t * 256 + i]); }
-        for (int i = 0; i < 128; ++i) { x[512 + i] = float(ik[t * 128 + i]); }
-        const std::vector<float> raw(x, x + C);
-        round_fp8(round_kv ? x : x + 512, round_kv ? C : 128);
-        std::vector<unsigned char> expected(row);
-        if (fp8) {
-            fp8_row(raw.data(), x, expected.data());
-        } else {
-            for (int i = 0; i < C; ++i) {
-                const B b(x[i]);
-                std::memcpy(&expected[2 * i], &b, 2);
+    if (oracle) {
+        std::vector<float> query(iq.host.begin(), iq.host.end());
+        round_fp8(query.data(), int(query.size()));
+        for (int t = 0; t < n; ++t) {
+            float* x = &cached[std::size_t(base + t) * C];
+            for (int i = 0; i < 256; ++i) { x[i] = float(keys[t * 256 + i]); }
+            for (int i = 0; i < 256; ++i) { x[256 + i] = float(v[t * 256 + i]); }
+            for (int i = 0; i < 128; ++i) { x[512 + i] = float(ik[t * 128 + i]); }
+            const std::vector<float> raw(x, x + C);
+            round_fp8(round_kv ? x : x + 512, round_kv ? C : 128);
+            std::vector<unsigned char> expected(row);
+            if (fp8) {
+                fp8_row(raw.data(), x, expected.data());
+            } else {
+                for (int i = 0; i < C; ++i) {
+                    const B b(x[i]);
+                    std::memcpy(&expected[2 * i], &b, 2);
+                }
             }
+            expect(std::equal(expected.begin(), expected.end(),
+                              &cache[std::size_t(base + t) * row]),
+                   std::string(fp8 ? "E4M3" : round_kv ? "rounded BF16" : "BF16") +
+                       " cache row of token " + std::to_string(t));
         }
-        expect(std::equal(expected.begin(), expected.end(),
-                          &cache[std::size_t(base + t) * row]),
-               std::string(fp8 ? "E4M3" : round_kv ? "rounded BF16" : "BF16") + " cache row of token " +
-                   std::to_string(t));
+        check_attention<G>(cached, query, std::vector<double>(q.host.begin(), q.host.end()), iw,
+                           top, y, base, n, 2e-6, .004);
     }
-    check_attention<G>(cached, query, std::vector<double>(q.host.begin(), q.host.end()), iw, top, y,
-                    base, n, 2e-6, .004);
+    if (splits) {
+        QuerySplitCheck c{};
+        c.a            = a;
+        c.cache_values = &cache;
+        c.top          = &top;
+        c.iq           = &iq;
+        c.out          = &y;
+        c.parts        = parts.p();
+        c.position     = pos.p();
+        c.limit        = end;
+        c.rows         = rows;
+        c.n            = n;
+        c.initial_cache = std::move(initial_cache);
+        c.full_cache    = cache.host;
+        c.initial_top   = std::move(initial_top);
+        c.full_top      = top.host;
+        c.initial_iq    = std::move(initial_iq);
+        c.full_query    = q.host;
+        c.full_out      = y.host;
+        c.label = std::string(fp8 ? "Exact" : "Bf16") +
+                  (round_kv ? " round_kv=true" : " round_kv=false");
+        check_query_head_splits<G>(c);
+    }
 }
 
 double half_at(const unsigned char* scales, int group) {
@@ -1541,7 +1690,7 @@ struct RowError {
 // attention over the decoded values matches the FP64 oracle.
 template <class G>
 void coded_attention(KvForm form, const char* name, int base, int n, double key_bound,
-                     double value_bound) {
+                     double value_bound, bool splits = false, bool oracle = true) {
     constexpr int C = k::cache_width, H = G::index_heads, QW = G::query_heads * 256;
     const RowLayout layout = row_layout(form);
     const int end = base + n, rows = n < 16 ? n : 32;
@@ -1569,6 +1718,16 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
     k::Attention early{};
     early.k = keys.p(), early.v = v.p(), early.idx_k = ik.p(), early.form = form;
     k::draft_cache<G>(early, cache.p(), first.p(), base, nullptr);
+    std::vector<unsigned char> initial_cache;
+    std::vector<int> initial_top;
+    std::vector<B> initial_iq;
+    if (splits) {
+        cache.load();
+        initial_cache = cache.host;
+        top.upload();
+        initial_top = top.host;
+        initial_iq  = iq.host;
+    }
     pos[0] = base;
     pos.upload();
     k::Attention a{q.p(),
@@ -1585,79 +1744,141 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
     top.load();
     y.load();
     cache.load();
-    // The tensor-core kernel rounds the values it decodes, turned keys and turned query to BF16.
-    const auto tier  = ninfer::ops::current_device_tier();
-    const bool tiles =
-        tier == ninfer::ops::DeviceTier::Ampere || tier == ninfer::ops::DeviceTier::Blackwell;
-    const auto read  = [&](std::vector<double>& x) {
-        if (tiles) {
-            for (double& z : x) { z = double(float(B(float(z)))); }
-        }
-    };
-    std::vector<float> cached(std::size_t(end) * C);
-    RowError ek, ev;
-    for (int p = 0; p < end; ++p) {
-        std::vector<float> x(C);
-        for (int i = 0; i < 256; ++i) { x[i] = float(keys[p * 256 + i]); }
-        for (int i = 0; i < 256; ++i) { x[256 + i] = float(v[p * 256 + i]); }
-        for (int i = 0; i < 128; ++i) { x[512 + i] = float(ik[p * 128 + i]); }
-        const float s = fp8_power(&x[512]); // of the values before rounding, as the release's rule
-        round_fp8(x.data(), C);
-        unsigned char* row = &cache[std::size_t(p) * layout.bytes];
-        std::vector<double> kd(256), vd(256);
-        for (int d = 0; d < 256; ++d) {
-            kd[d] = coded_value(key_coding(form), row, row + layout.key_scales, d);
-            vd[d] = coded_value(value_coding(form), row + layout.values,
-                                row + layout.value_scales, d);
-        }
-        std::vector<double> kr = kd, vr = vd; // as the attention reads them
-        read(kr);
-        read(vr);
-        if (rotated(form)) { unrotate(kd), unrotate(kr); }
-        float* to = &cached[std::size_t(p) * C];
-        for (int d = 0; d < 256; ++d) {
-            ek.add(kd[d], x[d]);
-            ev.add(vd[d], x[256 + d]);
-            to[d] = float(kr[d]), to[256 + d] = float(vr[d]);
-        }
-        std::uint32_t bits;
-        std::memcpy(&bits, &s, 4);
-        std::string why;
-        if (row[layout.index_scale] != static_cast<unsigned char>(bits >> 23)) {
-            why = "exponent " + std::to_string(row[layout.index_scale]) + " against " +
-                  std::to_string(bits >> 23);
-        }
-        for (int i = 0; i < 128; ++i) {
-            const unsigned char want = s ? e4m3(x[512 + i] / s) : 0;
-            if (why.empty() && row[layout.index + i] != want) {
-                why = "code " + std::to_string(i) + " " + std::to_string(row[layout.index + i]) +
-                      " against " + std::to_string(want) + " for " +
-                      std::to_string(float(ik[p * 128 + i]));
+    if (oracle) {
+        // The tensor-core kernel rounds the values it decodes, turned keys and turned query to
+        // BF16.
+        const auto tier = ninfer::ops::current_device_tier();
+        const bool tiles =
+            tier == ninfer::ops::DeviceTier::Ampere || tier == ninfer::ops::DeviceTier::Blackwell;
+        const auto read = [&](std::vector<double>& x) {
+            if (tiles) {
+                for (double& z : x) { z = double(float(B(float(z)))); }
             }
-            to[512 + i] = x[512 + i];
+        };
+        std::vector<float> cached(std::size_t(end) * C);
+        RowError ek, ev;
+        for (int p = 0; p < end; ++p) {
+            std::vector<float> x(C);
+            for (int i = 0; i < 256; ++i) { x[i] = float(keys[p * 256 + i]); }
+            for (int i = 0; i < 256; ++i) { x[256 + i] = float(v[p * 256 + i]); }
+            for (int i = 0; i < 128; ++i) { x[512 + i] = float(ik[p * 128 + i]); }
+            // of the values before rounding, as the release's rule
+            const float s = fp8_power(&x[512]);
+            round_fp8(x.data(), C);
+            unsigned char* row = &cache[std::size_t(p) * layout.bytes];
+            std::vector<double> kd(256), vd(256);
+            for (int d = 0; d < 256; ++d) {
+                kd[d] = coded_value(key_coding(form), row, row + layout.key_scales, d);
+                vd[d] = coded_value(value_coding(form), row + layout.values,
+                                    row + layout.value_scales, d);
+            }
+            std::vector<double> kr = kd, vr = vd; // as the attention reads them
+            read(kr);
+            read(vr);
+            if (rotated(form)) { unrotate(kd), unrotate(kr); }
+            float* to = &cached[std::size_t(p) * C];
+            for (int d = 0; d < 256; ++d) {
+                ek.add(kd[d], x[d]);
+                ev.add(vd[d], x[256 + d]);
+                to[d] = float(kr[d]), to[256 + d] = float(vr[d]);
+            }
+            std::uint32_t bits;
+            std::memcpy(&bits, &s, 4);
+            std::string why;
+            if (row[layout.index_scale] != static_cast<unsigned char>(bits >> 23)) {
+                why = "exponent " + std::to_string(row[layout.index_scale]) + " against " +
+                      std::to_string(bits >> 23);
+            }
+            for (int i = 0; i < 128; ++i) {
+                const unsigned char want = s ? e4m3(x[512 + i] / s) : 0;
+                if (why.empty() && row[layout.index + i] != want) {
+                    why = "code " + std::to_string(i) + " " +
+                          std::to_string(row[layout.index + i]) + " against " +
+                          std::to_string(want) + " for " +
+                          std::to_string(float(ik[p * 128 + i]));
+                }
+                to[512 + i] = x[512 + i];
+            }
+            for (int i = layout.index_scale + 1; i < layout.bytes; ++i) {
+                if (why.empty() && row[i]) { why = "pad byte " + std::to_string(i); }
+            }
+            expect(why.empty(), std::string(name) + " index keys of position " +
+                                    std::to_string(p) + ": " + why);
         }
-        for (int i = layout.index_scale + 1; i < layout.bytes; ++i) {
-            if (why.empty() && row[i]) { why = "pad byte " + std::to_string(i); }
+        std::cout << name << " rows: keys " << ek.rel() << ", values " << ev.rel()
+                  << " RMS error\n";
+        expect(ek.rel() < key_bound && ev.rel() < value_bound,
+               std::string(name) + " rows: keys " + std::to_string(ek.rel()) + ", values " +
+                   std::to_string(ev.rel()));
+        std::vector<float> query(iq.host.begin(), iq.host.end());
+        round_fp8(query.data(), int(query.size()));
+        // Each 128 of the query turns by H / 16 (unrotate) for the rk rows, which store H k / 8:
+        // it attends as H / 8 of that, the query itself unless the kernel rounded it.
+        std::vector<double> turned(q.host.begin(), q.host.end());
+        if (rotated(form) && tiles) {
+            unrotate(turned);
+            read(turned);
+            unrotate(turned);
+            for (double& z : turned) { z *= 2; }
         }
-        expect(why.empty(), std::string(name) + " index keys of position " + std::to_string(p) +
-                                ": " + why);
+        check_attention<G>(cached, query, turned, iw, top, y, base, n, 1e-4, .01);
     }
-    std::cout << name << " rows: keys " << ek.rel() << ", values " << ev.rel() << " RMS error\n";
-    expect(ek.rel() < key_bound && ev.rel() < value_bound,
-           std::string(name) + " rows: keys " + std::to_string(ek.rel()) + ", values " +
-               std::to_string(ev.rel()));
-    std::vector<float> query(iq.host.begin(), iq.host.end());
-    round_fp8(query.data(), int(query.size()));
-    // Each 128 of the query turns by H / 16 (unrotate) for the rk rows, which store H k / 8: it
-    // attends as H / 8 of that, the query itself unless the kernel rounded it.
-    std::vector<double> turned(q.host.begin(), q.host.end());
-    if (rotated(form) && tiles) {
-        unrotate(turned);
-        read(turned);
-        unrotate(turned);
-        for (double& z : turned) { z *= 2; }
+    if (splits) {
+        QuerySplitCheck c{};
+        c.a             = a;
+        c.cache_values  = &cache;
+        c.top           = &top;
+        c.iq            = &iq;
+        c.out           = &y;
+        c.parts         = parts.p();
+        c.position      = pos.p();
+        c.limit         = end;
+        c.rows          = rows;
+        c.n             = n;
+        c.initial_cache = std::move(initial_cache);
+        c.full_cache    = cache.host;
+        c.initial_top   = std::move(initial_top);
+        c.full_top      = top.host;
+        c.initial_iq    = std::move(initial_iq);
+        c.full_query    = q.host;
+        c.full_out      = y.host;
+        c.label         = name;
+        check_query_head_splits<G>(c);
     }
-    check_attention<G>(cached, query, turned, iw, top, y, base, n, 1e-4, .01);
+}
+
+// Every attention form and both a decode-piece call and a wide call agree bit for bit between a
+// full query-head call and each local range of query heads.
+template <class G>
+void split_query_heads() {
+    constexpr int heads = G::query_heads;
+    int covered         = 0;
+    for (const auto& [first, count] : attention_head_splits<G>()) {
+        expect(first == covered && count > 0 && first + count <= heads,
+               std::string(G::name) + ": attention split coverage");
+        covered = first + count;
+    }
+    expect(covered == heads, std::string(G::name) + ": attention splits cover every query head");
+    expect(k::attention_parts<G> == k::attention_parts_for(heads),
+           std::string(G::name) + ": full attention parts mismatch");
+    const std::mt19937 saved = rng;
+    rng.seed(static_cast<std::uint32_t>(heads * 1000 + 4));
+    const std::pair<bool, bool> rows[] = {{true, true}, {false, true}, {false, false}};
+    for (const auto [fp8, round_kv] : rows) {
+        attention<G>(100, 2, fp8, round_kv, true, false);
+        attention<G>(6000, 17, fp8, round_kv, true, false);
+    }
+    for (const auto& [form, name, key_bound, value_bound] :
+         {std::tuple{KvForm::K8v4, "k8v4", 1e-9, .12},
+          std::tuple{KvForm::Nvfp4, "nvfp4", .12, .12},
+          std::tuple{KvForm::Rk8v4, "rk8v4", 8e-3, .12},
+          std::tuple{KvForm::Rk4v4, "rk4v4", .13, .12},
+          std::tuple{KvForm::Rk4v4E8, "rk4v4-e8", .2, .12},
+          std::tuple{KvForm::Rk2v4E8, "rk2v4-e8", .57, .12}}) {
+        coded_attention<G>(form, name, 100, 2, key_bound, value_bound, true, false);
+        coded_attention<G>(form, name, 6000, 17, key_bound, value_bound, true, false);
+    }
+    rng = saved;
 }
 
 template <class G>
@@ -1899,6 +2120,7 @@ void geometry(bool wide_calls) {
         coded_attention<G>(form, name, 6000, 17, key_bound, value_bound);
     }
     draft<G>();
+    split_query_heads<G>();
     std::cout << G::name << " kernels passed\n";
 }
 
