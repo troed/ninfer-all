@@ -202,8 +202,8 @@ struct Core {
     // rows beside its own before combine(): every pair's row is the one a single device computes.
     // A hot placement (Model::owners) first numbers the routes in its order (`place`).
     struct Peer {
-        cudaStream_t stream = nullptr;
-        cudaStream_t dense  = nullptr;
+        cudaStream_t stream = nullptr; // expert work; under dense TP the peer's one stream
+        cudaStream_t dense  = nullptr; // dense TP's stream (aliases `stream` under dense TP)
         // Its CPU share of a narrow call's misses (outlives `delivery`, whose service calls it).
         std::unique_ptr<CpuExperts> cpu;
         std::unique_ptr<ExpertDelivery> delivery;
@@ -273,15 +273,13 @@ struct Core {
         ~Mark() { (void)cudaEventDestroy(event); }
     } forked, joined;
     // Dense tensor parallelism's stream fork and joins: rank 0's dense stream forks every peer's
-    // dense and expert streams and joins them back; state copies record a join event per peer.
-    Mark dense_fork, side_join;
-    std::vector<std::unique_ptr<Mark>> peer_dense_join, peer_expert_join, state_join;
+    // dense stream and joins it back; state copies record a join event per peer.
+    Mark dense_fork;
+    std::vector<std::unique_ptr<Mark>> peer_dense_join, state_join;
     std::unique_ptr<TensorParallelExchange> dense_exchange;
     std::vector<std::unique_ptr<StageLink>> down_links, up_links; // by destination peer rank
     std::vector<std::size_t> down_slots, up_slots;
     std::size_t dense_slot = 0;
-    std::unique_ptr<Blas> expert_blas;
-    DeviceBuffer expert_workspace, expert_words, expert_products32;
 
     ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
@@ -546,17 +544,19 @@ struct Core {
         if (replicated()) {
             peers.resize(device.size());
             peer_dense_join.resize(device.size());
-            peer_expert_join.resize(device.size());
             state_join.resize(device.size());
             peer_blas.resize(device.size());
             dense_ranks.resize(device.size());
             for (std::size_t r = 1; r < device.size(); ++r) {
                 RankBinding bind(device, r);
                 Peer& peer = peers[r];
+                // A dense-TP peer runs its dense and expert work on one stream: a replayed CUDA
+                // Graph with a branch beside a device-side expert-delivery wait can leave the
+                // service's copies behind that wait unfinished.
                 CUDA_CHECK(cudaStreamCreateWithFlags(&peer.dense, cudaStreamNonBlocking));
+                peer.stream        = peer.dense;
                 peer_dense_join[r] = std::make_unique<Mark>();
-                peer_expert_join[r] = std::make_unique<Mark>();
-                state_join[r] = std::make_unique<Mark>();
+                state_join[r]      = std::make_unique<Mark>();
             }
         }
         if (options.trail_rows) {
@@ -763,7 +763,7 @@ struct Core {
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
         if (ahead && !ahead->active()) { ahead.reset(); }
-        if (replicated() || (m.banks.empty() && n >= 64)) { // fork_experts()/dense path
+        if (!replicated() && m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
         }
         if (const auto& lora = options.lora) {
@@ -836,17 +836,7 @@ struct Core {
                     reserve_at(r, dr.top, score_rows * index_top * sizeof(int));
                 }
             }
-            // Rank 0's expert branch runs on side.stream beside its dense stream, so it has its own
-            // cuBLAS handle, workspace and decoded words. Each peer's dense stream has its own too.
-            expert_blas = std::make_unique<Blas>();
-            reserve(expert_workspace, 8U << 20);
-            check_blas(cublasSetStream(expert_blas->handle, side.stream));
-            check_blas(cublasSetWorkspace(expert_blas->handle, expert_workspace.p,
-                                          expert_workspace.bytes));
-            if (!tensor_cores) {
-                reserve(expert_products32, kernels::product_space * sizeof(float));
-            }
-            if (m.coded) { reserve(expert_words, 8U << 20); }
+            // Every peer's dense stream has its own cuBLAS handle, workspace and decoded words.
             for (std::size_t r = 1; r < rank_count(); ++r) {
                 RankBinding bind(device, r);
                 Peer& peer = peers[r];
@@ -858,7 +848,25 @@ struct Core {
                 if (!tensor_cores) {
                     reserve_at(r, peer.products32, kernels::product_space * sizeof(float));
                 }
-                if (m.coded) { reserve_at(r, peer.words, 8U << 20); }
+                if (m.coded) {
+                    // Enough decoded words for the largest encoded matrix this rank projects whole,
+                    // so a wide call does not split it into extra cuBLAS row bands.
+                    std::int64_t coded_values = 0;
+                    for (std::size_t i = 0; i < model.layers.size(); ++i) {
+                        const Layer& l = model.dense_layer(r, i);
+                        for (const Matrix* w :
+                             {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate, &l.idx_q,
+                              &l.idx_k, &l.idx_w, &l.up, &l.down, &l.router, &l.compress,
+                              &l.expand}) {
+                            if (w->encoded()) {
+                                coded_values = std::max(coded_values, w->values);
+                            }
+                        }
+                    }
+                    if (coded_values > 0) {
+                        reserve_at(r, peer.words, std::size_t(coded_values) * sizeof(B));
+                    }
+                }
                 reserve_at(0, peer.head_stage,
                            std::size_t(kHeadGatherRows) * local_head_rows(r) * sizeof(B));
             }
@@ -1096,7 +1104,9 @@ struct Core {
             if (!peer.stream && !peer.dense) { continue; }
             RankBinding bind(device, r);
             if (peer.stream) { (void)ninfer::wait_for_stream(peer.stream); }
-            if (peer.dense) { (void)ninfer::wait_for_stream(peer.dense); }
+            if (peer.dense && peer.dense != peer.stream) {
+                (void)ninfer::wait_for_stream(peer.dense);
+            }
             peer.delivery.reset();
             peer.cpu.reset();
             peer.blas.reset();
@@ -1108,26 +1118,25 @@ struct Core {
             peer.words           = {};
             peer.products32      = {};
             if (r < peer_dense_join.size()) { peer_dense_join[r].reset(); }
-            if (r < peer_expert_join.size()) { peer_expert_join[r].reset(); }
             if (r < state_join.size()) { state_join[r].reset(); }
             if (r < dense_ranks.size()) { dense_ranks[r] = RankStorage{}; }
             if (r < verification_trails.size()) { verification_trails[r] = DeviceBuffer{}; }
             for (auto& seq : sequences) {
                 if (r < seq.ranks.size()) { seq.ranks[r] = RankStorage{}; }
             }
+            if (peer.dense) {
+                (void)cudaStreamDestroy(peer.dense);
+                if (peer.stream == peer.dense) { peer.stream = nullptr; }
+                peer.dense = nullptr;
+            }
             if (peer.stream) {
                 (void)cudaStreamDestroy(peer.stream);
                 peer.stream = nullptr;
-            }
-            if (peer.dense) {
-                (void)cudaStreamDestroy(peer.dense);
-                peer.dense = nullptr;
             }
         }
         {
             RankBinding bind(device, 0);
             for (Peer& peer : peers) { peer.head_stage = {}; }
-            expert_blas.reset();
             dense_exchange.reset();
             down_links.clear();
             up_links.clear();
@@ -1740,8 +1749,8 @@ struct Core {
     }
 
     // Dense tensor parallelism's per-rank projection resources: rank 0's dense stream uses its
-    // whole-path handle and words; rank 0's expert stream and every peer's dense stream have their
-    // own handles, workspaces and decoded words.
+    // whole-path handle and words; every peer's dense stream has its own handle, workspace and
+    // decoded words.
     struct LinearResources {
         Blas* blas           = nullptr;
         DeviceBuffer* words  = nullptr;
@@ -1755,10 +1764,6 @@ struct Core {
         }
         Peer& peer = peers.at(r);
         return {peer.blas.get(), &peer.words, &peer.products32, peer.dense};
-    }
-
-    LinearResources expert_resources() {
-        return {expert_blas.get(), &expert_words, &expert_products32, side.stream};
     }
 
     void linear_with(const LinearResources& lr, const Matrix& w, const B* x, void* out, int rows,
@@ -1867,19 +1872,11 @@ struct Core {
         dense_slot = 0;
         std::fill(down_slots.begin(), down_slots.end(), 0);
         std::fill(up_slots.begin(), up_slots.end(), 0);
-        {
-            RankBinding bind(device, 0);
-            CUDA_CHECK(cudaEventRecord(dense_fork.event, stream));
-            if (side.stream) {
-                CUDA_CHECK(cudaStreamWaitEvent(side.stream, dense_fork.event, 0));
-            }
-        }
+        RankBinding bind(device, 0);
+        CUDA_CHECK(cudaEventRecord(dense_fork.event, stream));
         for (std::size_t r = 1; r < device.size(); ++r) {
-            RankBinding bind(device, r);
+            RankBinding peer_bind(device, r);
             CUDA_CHECK(cudaStreamWaitEvent(peers[r].dense, dense_fork.event, 0));
-            if (peers[r].stream) {
-                CUDA_CHECK(cudaStreamWaitEvent(peers[r].stream, dense_fork.event, 0));
-            }
         }
     }
 
@@ -1888,20 +1885,10 @@ struct Core {
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding bind(device, r);
             CUDA_CHECK(cudaEventRecord(peer_dense_join[r]->event, peers[r].dense));
-            if (peers[r].stream) {
-                CUDA_CHECK(cudaEventRecord(peer_expert_join[r]->event, peers[r].stream));
-            }
         }
-        {
-            RankBinding bind(device, 0);
-            if (side.stream) { CUDA_CHECK(cudaEventRecord(side_join.event, side.stream)); }
-            for (std::size_t r = 1; r < device.size(); ++r) {
-                CUDA_CHECK(cudaStreamWaitEvent(stream, peer_dense_join[r]->event, 0));
-                if (peers[r].stream) {
-                    CUDA_CHECK(cudaStreamWaitEvent(stream, peer_expert_join[r]->event, 0));
-                }
-            }
-            if (side.stream) { CUDA_CHECK(cudaStreamWaitEvent(stream, side_join.event, 0)); }
+        RankBinding bind(device, 0);
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, peer_dense_join[r]->event, 0));
         }
     }
 
@@ -2447,7 +2434,7 @@ struct Core {
     }
 
     // Their projections must not take cuBLAS, whose handle runs on one stream.
-    bool forks(int n) const { return side.stream && n <= kernels::projection_tokens; }
+    bool forks(int n) const { return side.stream && !replicated() && n <= kernels::projection_tokens; }
 
     // Only the MTP block's keys, values and index keys survive a target pass.
     // The target token at p pairs with the previous hidden state in cell p-1.
@@ -2728,22 +2715,26 @@ struct Core {
         dense_linear_on(r, l.down, tmp, dense_partial(r), hidden, dim, n, true);
     }
 
-    // A dense call over all ranks: every rank computes its shares of the target layers, exchanges
-    // dense projection sums in FP32 and BF16-rounds once, while rank 0's expert branch overlaps on
-    // its side stream. The head is gathered in token-major rows for narrow calls.
+    // A dense call over all ranks: every rank computes its shares of the target layers and
+    // exchanges dense projection sums in FP32 and BF16-rounds once. The head is gathered in
+    // token-major rows for narrow calls.
     void dense_run(Parts parts, int n, int limit, int rows, int first) {
         dense_prologue();
         const std::size_t ranks = device.size();
         auto* residual0 = static_cast<float*>(dense_ranks[0].residual.p);
         auto* ids0      = static_cast<int*>(tokens.p);
-        kernels::embed<G>(ids0, model.embedding, residual0, n, stream);
-        const bool image = model.vision && parts.size() == 1 &&
-                           inject(*parts.front().sequence, n, residual0);
-        if (image && model.mtp) {
-            kernels::save_embeddings<G>(residual0, static_cast<B*>(image_input.p), n, stream);
+        bool image = false;
+        {
+            RankBinding bind(device, 0);
+            kernels::embed<G>(ids0, model.embedding, residual0, n, stream);
+            image = model.vision && parts.size() == 1 &&
+                    inject(*parts.front().sequence, n, residual0);
+            if (image && model.mtp) {
+                kernels::save_embeddings<G>(residual0, static_cast<B*>(image_input.p), n, stream);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(dense_ranks[0].positions.p, position.p,
+                                       kSpanChunks * sizeof(int), cudaMemcpyDeviceToDevice, stream));
         }
-        CUDA_CHECK(cudaMemcpyAsync(dense_ranks[0].positions.p, position.p, kSpanChunks * sizeof(int),
-                                   cudaMemcpyDeviceToDevice, stream));
         for (std::size_t r = 1; r < ranks; ++r) {
             rank0_to_peer(r, dense_ranks[0].residual.p, dense_ranks[r].residual.p,
                           std::size_t(n) * 3 * hidden * sizeof(float));
@@ -2791,6 +2782,7 @@ struct Core {
             const bool dense_ffn = lw.kind == '-';
             // Connect the previous layer's pending write and read this layer's inputs.
             for (std::size_t r = 0; r < ranks; ++r) {
+                RankBinding bind(device, r);
                 const Layer& lr = model.dense_layer(r, i);
                 const kernels::Read mixer_input{lr.mixer.read, lr.mixer.norm, x_of(r)};
                 const kernels::Read ffn_input{lr.ffn.read, lr.ffn.norm, x_of(r)};
@@ -2815,25 +2807,19 @@ struct Core {
             B* expert_tmp  = nullptr;
             B* expert_down = nullptr;
             if (lw.bank >= 0) {
-                {
-                    RankBinding bind(device, 0);
-                    CUDA_CHECK(cudaEventRecord(forked.event, stream));
-                    CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
-                }
                 B* end = static_cast<B*>(scratch.p) + scratch.bytes / sizeof(B) / 16 * 16;
                 expert_tmp = end - std::size_t(n) * routes * (width + latent);
                 expert_down = expert_tmp - std::size_t(n) * latent;
-                route_with(lw, routed_of(0), expert_down, n, side.stream, expert_resources());
+                // Rank 0's expert delivery serves calls on its own stream (ExpertDelivery checks
+                // the stream), so it runs on rank 0's dense stream before this layer's mixer.
+                RankBinding bind(device, 0);
+                route_with(lw, routed_of(0), expert_down, n, stream, dense_resources(0));
                 routed_latent_on(lw, expert_down,
-                                 static_cast<B*>(dense_ranks[0].latent.p), expert_tmp, n,
-                                 side.stream);
-                {
-                    RankBinding bind(device, 0);
-                    CUDA_CHECK(cudaEventRecord(joined.event, side.stream));
-                }
+                                 static_cast<B*>(dense_ranks[0].latent.p), expert_tmp, n, stream);
             }
             if (!dense_ffn) {
                 for (std::size_t r = 0; r < ranks; ++r) {
+                    RankBinding bind(device, r);
                     dense_mixer(r, model.dense_layer(r, i), parts, x_of(r), y_of(r), tmp_of(r), n,
                                 limit);
                 }
@@ -2848,6 +2834,7 @@ struct Core {
                 }
                 if (lw.bank >= 0) {
                     for (std::size_t r = 0; r < ranks; ++r) {
+                        RankBinding bind(device, r);
                         const Layer& lr = model.dense_layer(r, i);
                         const kernels::Read ffn_input{lr.ffn.read, lr.ffn.norm, x_of(r)};
                         kernels::connect<G>(residual_of(r), pending[r], {ffn_input}, n,
@@ -2858,6 +2845,7 @@ struct Core {
             }
             if (dense_ffn || lw.bank >= 0) {
                 for (std::size_t r = 0; r < ranks; ++r) {
+                    RankBinding bind(device, r);
                     dense_feed_forward(r, model.dense_layer(r, i), x_of(r), tmp_of(r), n,
                                        dense_ffn);
                 }
@@ -2866,15 +2854,12 @@ struct Core {
                 }
                 dense_sum(sum_outs, std::int64_t(n) * hidden);
                 if (lw.bank >= 0) {
-                    {
-                        RankBinding bind(device, 0);
-                        CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
-                    }
                     for (std::size_t r = 1; r < ranks; ++r) {
                         rank0_to_peer(r, dense_ranks[0].latent.p, dense_ranks[r].latent.p,
                                       std::size_t(n) * latent * sizeof(B));
                     }
                     for (std::size_t r = 0; r < ranks; ++r) {
+                        RankBinding bind(device, r);
                         const Layer& lr = model.dense_layer(r, i);
                         dense_linear_on(r, lr.expand,
                                         static_cast<const B*>(dense_ranks[r].latent.p),
@@ -2898,6 +2883,7 @@ struct Core {
         if (outputs) {
             if (outputs < n) {
                 for (std::size_t r = 0; r < ranks; ++r) {
+                    RankBinding bind(device, r);
                     if (pending[r].connection) {
                         kernels::connect<G>(residual_of(r), pending[r], {}, n, rank_stream(r));
                         pending[r] = {};
@@ -2905,6 +2891,7 @@ struct Core {
                 }
             }
             for (std::size_t r = 0; r < ranks; ++r) {
+                RankBinding bind(device, r);
                 const kernels::Read readout{model.readout_shares.at(r), model.norm_shares.at(r),
                                             x_of(r)};
                 kernels::connect<G>(
@@ -2914,6 +2901,7 @@ struct Core {
             }
         } else {
             for (std::size_t r = 0; r < ranks; ++r) {
+                RankBinding bind(device, r);
                 if (pending[r].connection) {
                     kernels::connect<G>(residual_of(r), pending[r], {}, n, rank_stream(r));
                     pending[r] = {};
@@ -2921,6 +2909,7 @@ struct Core {
             }
         }
         if (model.mtp) {
+            RankBinding bind(device, 0);
             const std::size_t stride0 = recurrence_bytes(0);
             for (std::size_t pi = 0; pi < parts.size(); ++pi) {
                 const Part& part = parts[pi];
@@ -2946,6 +2935,7 @@ struct Core {
             auto* logits_out = static_cast<B*>(logits.p) + std::int64_t(first) * vocab;
             if (kept <= kHeadGatherRows) {
                 for (std::size_t r = 0; r < ranks; ++r) {
+                    RankBinding bind(device, r);
                     const int lrows = int(local_head_rows(r));
                     dense_linear_on(r, model.head_share(r),
                                     x_of(r) + std::int64_t(outputs - kept) * hidden,
@@ -2972,6 +2962,7 @@ struct Core {
                     }
                 }
             } else {
+                RankBinding bind(device, 0);
                 dense_linear_on(0, model.head,
                                 x_of(0) + std::int64_t(outputs - kept) * hidden, logits_out,
                                 vocab, hidden, kept);
@@ -2982,6 +2973,7 @@ struct Core {
 
     void sync_before_whole(Sequence& s) {
         if (!replicated()) { return; }
+        RankBinding bind(device, 0);
         for (const Layer& l : model.layers) {
             if (l.kind != 'M') { continue; }
             auto* full = static_cast<std::byte*>(full_recurrence.p) +
@@ -3006,6 +2998,7 @@ struct Core {
 
     void sync_after_whole(Sequence& s, std::uint32_t old_position, std::uint32_t new_position) {
         if (!replicated()) { return; }
+        RankBinding bind(device, 0);
         for (const Layer& l : model.layers) {
             if (l.kind != 'M') { continue; }
             const auto* full = static_cast<const std::byte*>(full_recurrence.p) +

@@ -84,11 +84,10 @@ std::vector<float> row_of(const std::vector<float>& logits, std::uint32_t rows, 
             logits.begin() + std::ptrdiff_t((row + 1) * vocab)};
 }
 
-double largest_difference(const std::vector<float>& a, const std::vector<float>& b,
-                          std::int32_t domain) {
+double largest_difference(const std::vector<float>& a, const std::vector<float>& b) {
     double worst = 0;
-    for (std::int32_t i = 0; i < domain; ++i) {
-        worst = std::max(worst, double(std::fabs(a[std::size_t(i)] - b[std::size_t(i)])));
+    for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        worst = std::max(worst, double(std::fabs(a[i] - b[i])));
     }
     return worst;
 }
@@ -135,7 +134,7 @@ mistral5::Options make_options(bool dense_parallel, bool cuda_graphs) {
 void compare_rows(const std::string& label, const std::vector<float>& tested,
                   const std::vector<float>& reference, std::uint32_t rows, std::int32_t domain,
                   double bound = 0.25, bool require_argmax = true) {
-    const double worst = largest_difference(tested, reference, domain);
+    const double worst = largest_difference(tested, reference);
     std::cout << label << ", max |logit difference|: " << worst << '\n';
     expect(worst <= bound, label + " lies within the dense tensor-parallel logit bound");
     if (!require_argmax) { return; }
@@ -196,199 +195,204 @@ int main() {
 
     mistral5::Executor dense(*model, device, make_options(true, true));
     dense.warm_up();
-    mistral5::Executor whole(*model, device, make_options(false, false));
-    whole.warm_up();
-    mistral5::Executor dense_eager(*model, device, make_options(true, false));
-    dense_eager.warm_up();
-
-    // Short prompt on the dense path, then greedy decode beside the whole-rank path.
+    // On a 12 GiB card the loaded model plus two executors' expert banks fit, three do not; the
+    // whole-rank reference runs against `dense` here and is released before the eager dense
+    // executor is constructed for graph replay.
     {
-        const auto prompt = tokens(32, 1);
-        dense.reset(0);
-        whole.reset(0);
-        dense.forward(0, prompt, 1);
-        whole.forward(0, prompt, 1);
-        const auto dense_logits = host_logits(dense, 1);
-        const auto whole_logits = host_logits(whole, 1);
-        compare_rows("short prompt", dense_logits, whole_logits, 1, domain, 0.25, false);
-        std::int32_t next = argmax(row_of(whole_logits, 1, 0), domain);
-        for (int step = 0; step < 24; ++step) {
-            const std::array<std::uint32_t, 1> slots{0};
-            const std::array<std::int32_t, 1> token{next};
-            dense.decode(slots, token);
-            whole.decode(slots, token);
+        mistral5::Executor whole(*model, device, make_options(false, false));
+        whole.warm_up();
+
+        // Short prompt on the dense path, then greedy decode beside the whole-rank path.
+        {
+            const auto prompt = tokens(32, 1);
+            dense.reset(0);
+            whole.reset(0);
+            dense.forward(0, prompt, 1);
+            whole.forward(0, prompt, 1);
+            const auto dense_logits = host_logits(dense, 1);
+            const auto whole_logits = host_logits(whole, 1);
+            compare_rows("short prompt", dense_logits, whole_logits, 1, domain, 0.25, false);
+            std::int32_t next = argmax(row_of(whole_logits, 1, 0), domain);
+            for (int step = 0; step < 24; ++step) {
+                const std::array<std::uint32_t, 1> slots{0};
+                const std::array<std::int32_t, 1> token{next};
+                dense.decode(slots, token);
+                whole.decode(slots, token);
+                const auto tested = host_logits(dense, 1), reference = host_logits(whole, 1);
+                compare_rows("short decode step " + std::to_string(step), tested, reference, 1, domain);
+                next = argmax(row_of(reference, 1, 0), domain);
+            }
+        }
+
+        // Long prompt: the dense executor gathers its replicated state, runs the whole rank-0 path
+        // and scatters it back, so the prompt logits are bit-identical to the whole executor's.
+        {
+            const auto prompt = tokens(128, 2);
+            dense.reset(0);
+            whole.reset(0);
+            dense.forward(0, prompt, 1);
+            whole.forward(0, prompt, 1);
             const auto tested = host_logits(dense, 1), reference = host_logits(whole, 1);
-            compare_rows("short decode step " + std::to_string(step), tested, reference, 1, domain);
-            next = argmax(row_of(reference, 1, 0), domain);
+            std::cout << "long prompt max |logit difference|: "
+                      << largest_difference(tested, reference) << '\n';
+            expect(identical(tested, reference, domain),
+                   "long prompt logits are bit-identical to the whole path");
+            std::int32_t next = argmax(row_of(reference, 1, 0), domain);
+            for (int step = 0; step < 12; ++step) {
+                const std::array<std::uint32_t, 1> slots{0};
+                const std::array<std::int32_t, 1> token{next};
+                dense.decode(slots, token);
+                whole.decode(slots, token);
+                const auto a = host_logits(dense, 1), b = host_logits(whole, 1);
+                compare_rows("long decode step " + std::to_string(step), a, b, 1, domain);
+                next = argmax(row_of(b, 1, 0), domain);
+            }
         }
-    }
 
-    // Long prompt: the dense executor gathers its replicated state, runs the whole rank-0 path and
-    // scatters it back, so the prompt logits are bit-identical to the whole executor's.
-    {
-        const auto prompt = tokens(128, 2);
-        dense.reset(0);
-        whole.reset(0);
-        dense.forward(0, prompt, 1);
-        whole.forward(0, prompt, 1);
-        const auto tested = host_logits(dense, 1), reference = host_logits(whole, 1);
-        std::cout << "long prompt max |logit difference|: "
-                  << largest_difference(tested, reference, domain) << '\n';
-        expect(identical(tested, reference, domain),
-               "long prompt logits are bit-identical to the whole path");
-        std::int32_t next = argmax(row_of(reference, 1, 0), domain);
-        for (int step = 0; step < 12; ++step) {
-            const std::array<std::uint32_t, 1> slots{0};
-            const std::array<std::int32_t, 1> token{next};
-            dense.decode(slots, token);
-            whole.decode(slots, token);
+        // A second whole-path prompt after dense decode, then transitions between dense short chunks
+        // and whole long chunks on one sequence.
+        {
+            const auto second = tokens(96, 3);
+            dense.reset(0);
+            whole.reset(0);
+            dense.forward(0, second, 1);
+            whole.forward(0, second, 1);
             const auto a = host_logits(dense, 1), b = host_logits(whole, 1);
-            compare_rows("long decode step " + std::to_string(step), a, b, 1, domain);
-            next = argmax(row_of(b, 1, 0), domain);
-        }
-    }
+            expect(identical(a, b, domain), "second long prompt logits are bit-identical");
+            std::int32_t next = argmax(row_of(b, 1, 0), domain);
+            for (int step = 0; step < 4; ++step) {
+                const std::array<std::uint32_t, 1> slots{0};
+                const std::array<std::int32_t, 1> token{next};
+                dense.decode(slots, token);
+                whole.decode(slots, token);
+                const auto x = host_logits(dense, 1), y = host_logits(whole, 1);
+                compare_rows("second prompt decode " + std::to_string(step), x, y, 1, domain);
+                next = argmax(row_of(y, 1, 0), domain);
+            }
 
-    // A second whole-path prompt after dense decode, then transitions between dense short chunks
-    // and whole long chunks on one sequence.
-    {
-        const auto second = tokens(96, 3);
-        dense.reset(0);
-        whole.reset(0);
-        dense.forward(0, second, 1);
-        whole.forward(0, second, 1);
-        const auto a = host_logits(dense, 1), b = host_logits(whole, 1);
-        expect(identical(a, b, domain), "second long prompt logits are bit-identical");
-        std::int32_t next = argmax(row_of(b, 1, 0), domain);
-        for (int step = 0; step < 4; ++step) {
+            const auto head  = tokens(32, 4);
+            const auto tail  = tokens(96, 5);
+            dense.reset(0);
+            whole.reset(0);
+            dense.forward(0, head, 1);
+            whole.forward(0, head, 1);
+            compare_rows("short then long head", host_logits(dense, 1), host_logits(whole, 1), 1,
+                         domain, 0.25, false);
+            dense.forward(0, tail, 1);
+            whole.forward(0, tail, 1);
+            compare_rows("short then long tail", host_logits(dense, 1), host_logits(whole, 1), 1,
+                         domain, 0.25, false);
+            next = argmax(row_of(host_logits(whole, 1), 1, 0), domain);
+            for (int step = 0; step < 4; ++step) {
+                const std::array<std::uint32_t, 1> slots{0};
+                const std::array<std::int32_t, 1> token{next};
+                dense.decode(slots, token);
+                whole.decode(slots, token);
+                const auto x = host_logits(dense, 1), y = host_logits(whole, 1);
+                compare_rows("short-long decode " + std::to_string(step), x, y, 1, domain);
+                next = argmax(row_of(y, 1, 0), domain);
+            }
+
+            dense.reset(0);
+            whole.reset(0);
+            dense.forward(0, tokens(128, 6), 1);
+            whole.forward(0, tokens(128, 6), 1);
+            expect(identical(host_logits(dense, 1), host_logits(whole, 1), domain),
+                   "long then short prompt starts from identical state");
+            dense.forward(0, tokens(32, 7), 1);
+            whole.forward(0, tokens(32, 7), 1);
+            compare_rows("long then short tail", host_logits(dense, 1), host_logits(whole, 1), 1,
+                         domain, 0.25, false);
+        }
+
+        // Two sequence slots decoded together in both orders, then verified with mixed widths.
+        {
+            const auto p0 = tokens(24, 11), p1 = tokens(37, 17);
+            dense.reset(0);
+            dense.reset(1);
+            whole.reset(0);
+            whole.reset(1);
+            dense.forward(0, p0, 1);
+            dense.forward(1, p1, 1);
+            whole.forward(0, p0, 1);
+            whole.forward(1, p1, 1);
+
+            const std::array<std::uint32_t, 2> slots{0, 1};
+            const auto first_tokens = tokens(2, 40);
+            dense.decode(slots, first_tokens);
+            whole.decode(slots, first_tokens);
+            compare_rows("together decode 0,1", host_logits(dense, 2), host_logits(whole, 2), 2, domain);
+            const auto whole_a = host_logits(whole, 2);
+            const std::int32_t next0 = argmax(row_of(whole_a, 2, 0), domain);
+            const std::int32_t next1 = argmax(row_of(whole_a, 2, 1), domain);
+
+            const std::array<std::uint32_t, 2> reversed{1, 0};
+            const std::array<std::int32_t, 2> reverse_tokens{next1, next0};
+            dense.decode(reversed, reverse_tokens);
+            whole.decode(reversed, reverse_tokens);
+            compare_rows("together decode 1,0", host_logits(dense, 2), host_logits(whole, 2), 2,
+                         domain);
+            const auto whole_b = host_logits(whole, 2);
+            const std::int32_t n0 = argmax(row_of(whole_b, 2, 1), domain);
+            const std::int32_t n1 = argmax(row_of(whole_b, 2, 0), domain);
+
+            dense.reset(0);
+            dense.reset(1);
+            whole.reset(0);
+            whole.reset(1);
+            dense.forward(0, p0, 1);
+            dense.forward(1, p1, 1);
+            whole.forward(0, p0, 1);
+            whole.forward(1, p1, 1);
+            const auto verify_tokens = tokens(6, 50);
+            const std::array<std::uint32_t, 2> widths{2, 4};
+            dense.verify(slots, verify_tokens, widths);
+            whole.verify(slots, verify_tokens, widths);
+            expect(dense.position(0) == whole.position(0) && dense.position(0) == p0.size() + 2,
+                   "verify advances the first slot by its width");
+            expect(dense.position(1) == whole.position(1) && dense.position(1) == p1.size() + 4,
+                   "verify advances the second slot by its width");
+            compare_rows("together verify 2,4", host_logits(dense, 6), host_logits(whole, 6), 6,
+                         domain);
+            const std::array<std::uint32_t, 2> kept{1, 3};
+            dense.commit(slots, kept);
+            whole.commit(slots, kept);
+            expect(dense.position(0) == whole.position(0) && dense.position(1) == whole.position(1),
+                   "commit leaves both executors at the same positions");
+            const std::array<std::int32_t, 2> follow{n0, n1};
+            dense.decode(slots, follow);
+            whole.decode(slots, follow);
+            compare_rows("decode after verify/commit", host_logits(dense, 2), host_logits(whole, 2), 2,
+                         domain);
+        }
+
+        // Repeated identical dense calls are bit-identical, including across snapshot/restore.
+        {
+            const auto prompt = tokens(16, 8);
+            dense.reset(0);
+            whole.reset(0);
+            dense.forward(0, prompt, 1);
+            whole.forward(0, prompt, 1);
+            mistral5::Snapshot snapshot;
+            dense.snapshot(0, snapshot);
             const std::array<std::uint32_t, 1> slots{0};
-            const std::array<std::int32_t, 1> token{next};
+            const std::array<std::int32_t, 1> token{tokens(1, 60)[0]};
             dense.decode(slots, token);
             whole.decode(slots, token);
-            const auto x = host_logits(dense, 1), y = host_logits(whole, 1);
-            compare_rows("second prompt decode " + std::to_string(step), x, y, 1, domain);
-            next = argmax(row_of(y, 1, 0), domain);
-        }
-
-        const auto head  = tokens(32, 4);
-        const auto tail  = tokens(96, 5);
-        dense.reset(0);
-        whole.reset(0);
-        dense.forward(0, head, 1);
-        whole.forward(0, head, 1);
-        compare_rows("short then long head", host_logits(dense, 1), host_logits(whole, 1), 1,
-                     domain, 0.25, false);
-        dense.forward(0, tail, 1);
-        whole.forward(0, tail, 1);
-        compare_rows("short then long tail", host_logits(dense, 1), host_logits(whole, 1), 1,
-                     domain, 0.25, false);
-        next = argmax(row_of(host_logits(whole, 1), 1, 0), domain);
-        for (int step = 0; step < 4; ++step) {
-            const std::array<std::uint32_t, 1> slots{0};
-            const std::array<std::int32_t, 1> token{next};
+            const auto first = host_logits(dense, 1);
+            compare_rows("deterministic dense reference", first, host_logits(whole, 1), 1, domain);
+            dense.restore(0, snapshot);
             dense.decode(slots, token);
-            whole.decode(slots, token);
-            const auto x = host_logits(dense, 1), y = host_logits(whole, 1);
-            compare_rows("short-long decode " + std::to_string(step), x, y, 1, domain);
-            next = argmax(row_of(y, 1, 0), domain);
+            const auto again = host_logits(dense, 1);
+            expect(identical(first, again, domain), "restored dense call repeats bit for bit");
         }
-
-        dense.reset(0);
-        whole.reset(0);
-        dense.forward(0, tokens(128, 6), 1);
-        whole.forward(0, tokens(128, 6), 1);
-        expect(identical(host_logits(dense, 1), host_logits(whole, 1), domain),
-               "long then short prompt starts from identical state");
-        dense.forward(0, tokens(32, 7), 1);
-        whole.forward(0, tokens(32, 7), 1);
-        compare_rows("long then short tail", host_logits(dense, 1), host_logits(whole, 1), 1,
-                     domain, 0.25, false);
-    }
-
-    // Two sequence slots decoded together in both orders, then verified with mixed widths.
-    {
-        const auto p0 = tokens(24, 11), p1 = tokens(37, 17);
-        dense.reset(0);
-        dense.reset(1);
-        whole.reset(0);
-        whole.reset(1);
-        dense.forward(0, p0, 1);
-        dense.forward(1, p1, 1);
-        whole.forward(0, p0, 1);
-        whole.forward(1, p1, 1);
-
-        const std::array<std::uint32_t, 2> slots{0, 1};
-        const auto first_tokens = tokens(2, 40);
-        dense.decode(slots, first_tokens);
-        whole.decode(slots, first_tokens);
-        compare_rows("together decode 0,1", host_logits(dense, 2), host_logits(whole, 2), 2, domain);
-        const auto whole_a = host_logits(whole, 2);
-        const std::int32_t next0 = argmax(row_of(whole_a, 2, 0), domain);
-        const std::int32_t next1 = argmax(row_of(whole_a, 2, 1), domain);
-
-        const std::array<std::uint32_t, 2> reversed{1, 0};
-        const std::array<std::int32_t, 2> reverse_tokens{next1, next0};
-        dense.decode(reversed, reverse_tokens);
-        whole.decode(reversed, reverse_tokens);
-        compare_rows("together decode 1,0", host_logits(dense, 2), host_logits(whole, 2), 2,
-                     domain);
-        const auto whole_b = host_logits(whole, 2);
-        const std::int32_t n0 = argmax(row_of(whole_b, 2, 1), domain);
-        const std::int32_t n1 = argmax(row_of(whole_b, 2, 0), domain);
-
-        dense.reset(0);
-        dense.reset(1);
-        whole.reset(0);
-        whole.reset(1);
-        dense.forward(0, p0, 1);
-        dense.forward(1, p1, 1);
-        whole.forward(0, p0, 1);
-        whole.forward(1, p1, 1);
-        const auto verify_tokens = tokens(6, 50);
-        const std::array<std::uint32_t, 2> widths{2, 4};
-        dense.verify(slots, verify_tokens, widths);
-        whole.verify(slots, verify_tokens, widths);
-        expect(dense.position(0) == whole.position(0) && dense.position(0) == p0.size() + 2,
-               "verify advances the first slot by its width");
-        expect(dense.position(1) == whole.position(1) && dense.position(1) == p1.size() + 4,
-               "verify advances the second slot by its width");
-        compare_rows("together verify 2,4", host_logits(dense, 6), host_logits(whole, 6), 6,
-                     domain);
-        const std::array<std::uint32_t, 2> kept{1, 3};
-        dense.commit(slots, kept);
-        whole.commit(slots, kept);
-        expect(dense.position(0) == whole.position(0) && dense.position(1) == whole.position(1),
-               "commit leaves both executors at the same positions");
-        const std::array<std::int32_t, 2> follow{n0, n1};
-        dense.decode(slots, follow);
-        whole.decode(slots, follow);
-        compare_rows("decode after verify/commit", host_logits(dense, 2), host_logits(whole, 2), 2,
-                     domain);
-    }
-
-    // Repeated identical dense calls are bit-identical, including across snapshot/restore.
-    {
-        const auto prompt = tokens(16, 8);
-        dense.reset(0);
-        whole.reset(0);
-        dense.forward(0, prompt, 1);
-        whole.forward(0, prompt, 1);
-        mistral5::Snapshot snapshot;
-        dense.snapshot(0, snapshot);
-        const std::array<std::uint32_t, 1> slots{0};
-        const std::array<std::int32_t, 1> token{tokens(1, 60)[0]};
-        dense.decode(slots, token);
-        whole.decode(slots, token);
-        const auto first = host_logits(dense, 1);
-        compare_rows("deterministic dense reference", first, host_logits(whole, 1), 1, domain);
-        dense.restore(0, snapshot);
-        dense.decode(slots, token);
-        const auto again = host_logits(dense, 1);
-        expect(identical(first, again, domain), "restored dense call repeats bit for bit");
     }
 
     // Graph replay against eager dense calls: decode, pair decode in both orders, pair verify,
     // commit and positions all advance without stale inputs.
     {
+        mistral5::Executor dense_eager(*model, device, make_options(true, false));
+        dense_eager.warm_up();
         const auto p0 = tokens(32, 21), p1 = tokens(17, 31);
         dense.reset(0);
         dense.reset(1);
