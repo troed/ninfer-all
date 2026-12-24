@@ -461,8 +461,9 @@ private:
 // Each rank's speed for dividing work by: the device-to-device copy bandwidth of its card in bytes
 // per second, shared evenly by the ranks one card holds (`--devices 0,0`). A decode step reads every
 // weight once, so a rank's share of the weights takes time in proportion to this. Measured with a
-// short copy on each card; cards of one model (name, memory, multiprocessors, capability) take the
-// mean of theirs, so the shares they divide stay the same from start to start.
+// short copy on each card; cards of one model (name, memory within 1%, multiprocessors,
+// capability) take the mean of theirs, so the shares they divide stay the same from start to
+// start.
 [[nodiscard]] std::vector<double> rank_copy_bandwidth(const DeviceContext& context);
 
 // Each rank's bus speed: the bandwidth of a copy from pinned host memory to its card in bytes per
