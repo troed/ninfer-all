@@ -13,6 +13,7 @@
 #include "runtime/engine/weight_values.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <optional>
 #include <set>
@@ -112,11 +113,24 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         }
         if (form == models::mistral5::KvForm::Index) {
             throw std::invalid_argument(
-                "Mistral 5 does not support sealed KV (sk4v4/sk4v2/sk2v2) with --tensor-parallel");
+                "Mistral 5 does not support --kv-dtype sk4v4, sk4v2 or sk2v2 (sealed KV) "
+                "with --tensor-parallel");
         }
         if (options.kv_page_budget_mib != 0) {
             throw std::invalid_argument(
                 "Mistral 5 does not support --kv-page-budget with --tensor-parallel");
+        }
+        if (!options.tensor_split.empty()) {
+            if (options.tensor_split.size() != device.size()) {
+                throw std::invalid_argument(
+                    "Mistral 5 --tensor-split needs one weight per device in --devices");
+            }
+            for (const double weight : options.tensor_split) {
+                if (!(weight > 0.0 && std::isfinite(weight))) {
+                    throw std::invalid_argument(
+                        "Mistral 5 --tensor-split weights must be positive and finite");
+                }
+            }
         }
         std::string why;
         if (!models::mistral5::dense_parallel_devices_compatible(device, &why)) {
@@ -161,7 +175,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         if (dense_split.empty()) { dense_split = rank_copy_bandwidth(device); }
         if (dense_split.size() != device.size() || device.size() < 2) {
             throw std::invalid_argument(
-                "Mistral 5 --tensor-parallel needs one split weight per device, two or more");
+                "Mistral 5 --tensor-parallel needs --tensor-split with one weight per device "
+                "in --devices");
         }
     }
     // Expert parallelism with the experts on the devices: each device's share, by --tensor-split
