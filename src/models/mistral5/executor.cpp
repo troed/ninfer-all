@@ -214,10 +214,11 @@ struct Core {
         // Its CPU share of a narrow call's misses (outlives `delivery`, whose service calls it).
         std::unique_ptr<CpuExperts> cpu;
         std::unique_ptr<ExpertDelivery> delivery;
-        // Dense TP's deferred delivery call: begin() and cached pairs are queued on `stream`;
-        // dense work follows on `dense`, then await() and the missing pairs. Delivery uses one
-        // stream per rank (stream aliases dense, mapped_host_copy.h's single-stream graph
-        // contract); device experts keep distinct streams joined before the dense work continues.
+        // Deferred delivery call (dense TP and whole-run prompts): begin() and cached pairs are
+        // queued on `stream`; the rank's other work follows, then await() and the missing pairs
+        // complete in finish_peer_expert() on that caller's stream. Delivery uses one stream per
+        // rank (stream aliases dense, mapped_host_copy.h's single-stream graph contract); device
+        // experts keep distinct streams joined before the dense work continues.
         bool expert_pending = false;
         ExpertDelivery::Call expert_call;
         const int* expert_ids = nullptr;
@@ -2435,8 +2436,10 @@ struct Core {
                 l.bank, mine, std::uint32_t(pairs), peer.stream,
                 peer.cpu && narrow(n) ? std::span(&in_, 1) : std::span<const ExpertDelivery::Input>());
             if (defer) {
-                // Dense TP: queue begin() and cached pairs before dense work; await() and the
-                // missing pairs follow on peer.dense after dense work (same stream for delivery).
+                // Deferred (dense TP and whole-run prompts): queue begin() and cached pairs
+                // before the rank's other work; await() and the missing pairs follow in
+                // finish_peer_expert() on the caller's completion stream (the delivery stream
+                // under dense TP).
                 peer.expert_pending = true;
                 peer.expert_call    = c;
                 peer.expert_ids     = mine;
@@ -2457,31 +2460,31 @@ struct Core {
         }
     }
 
-    // Peer `r`'s deferred delivery completion on its dense stream (after the expert stream joined):
-    // await() the service, run the missing pairs, and reply.
-    void finish_peer_expert(const Layer& l, int n, std::size_t r) {
+    // Peer `r`'s deferred delivery completion on `on` (the caller passes the stream after any
+    // device-expert join): await() the service, run the missing pairs, and reply.
+    void finish_peer_expert(const Layer& l, int n, std::size_t r, cudaStream_t on) {
         Peer& peer = peers[r];
         if (!peer.expert_pending) { return; }
         const auto [first, last] = ranges[r];
         const std::size_t pairs  = std::size_t(n) * routes;
-        peer.delivery->await(peer.dense);
+        peer.delivery->await(on);
         if (narrow(n)) {
             kernels::narrow_experts<G>(l, peer.delivery->tables(l.bank), int(last - first),
                                        peer.expert_call.missing_ids, peer.expert_x,
                                        peer.products(), static_cast<B*>(exchange->part(r)), n,
-                                       routes, peer.dense);
+                                       routes, on);
         } else {
             kernels::expert_products<G>(l, peer.delivery->tables(l.bank), int(last - first),
                                         peer.expert_ids, peer.expert_x, peer.products(),
                                         static_cast<B*>(exchange->part(r)), peer.grouping(), n,
-                                        routes, peer.dense, fast_experts);
+                                        routes, on, fast_experts);
         }
         if (peer.expert_call.cpu) {
             kernels::take_rows<G>(peer.expert_call.products, static_cast<B*>(exchange->part(r)),
                                   peer.expert_call.cached_ids, peer.expert_call.missing_ids,
-                                  peer.expert_call.cpu, n, routes, peer.dense);
+                                  peer.expert_call.cpu, n, routes, on);
         }
-        exchange->reply(r, pairs * latent * sizeof(B), slot, peer.dense);
+        exchange->reply(r, pairs * latent * sizeof(B), slot, on);
         peer.expert_pending = false;
     }
 
@@ -3017,14 +3020,14 @@ struct Core {
                 if (lw.bank >= 0) {
                     // Complete each peer's deferred expert call after its dense sums. A delivery
                     // peer shares its dense stream; a device-expert peer's distinct expert stream
-                    // is joined first.
+                    // is joined first. Finish on the dense stream after that join.
                     for (std::size_t r = 1; r < ranks; ++r) {
                         RankBinding bind(device, r);
                         if (peers[r].stream != peers[r].dense) {
                             CUDA_CHECK(cudaStreamWaitEvent(peers[r].dense,
                                                            peer_expert_join[r]->event, 0));
                         }
-                        finish_peer_expert(lw, n, r);
+                        finish_peer_expert(lw, n, r, peers[r].dense);
                     }
                     RankBinding bind(device, 0);
                     if (delivery) {
@@ -3284,7 +3287,7 @@ struct Core {
                 if (forked) {
                     fork_experts(l, routed, n);
                 } else {
-                    route(l, routed, down, n);
+                    route_with(l, routed, down, n, stream, dense_resources(0), true);
                 }
             } else {
                 connect(residual, {l.kind != '-' ? mixer_input : ffn_input}, n);
@@ -3300,6 +3303,11 @@ struct Core {
                     if (forked) {
                         join_experts();
                     } else {
+                        for (std::size_t r = 1; r < peers.size(); ++r) {
+                            RankBinding bind(device, r);
+                            finish_peer_expert(l, n, r, peers[r].stream);
+                        }
+                        RankBinding bind(device, 0);
                         routed_experts(l, down, x, routed, tmp, n);
                     }
                 }

@@ -76,9 +76,10 @@ int main() {
     DeviceContext device(ids);
     device.bind_to_current_thread();
     const artifact::Reader reader(artifact_path);
-    const std::vector<double> dense_split{1.0, 1.0};
+    const std::vector<double> dense_split(ids.size(), 1.0);
     const std::vector<double> expert_split =
-        place == ExpertResidency::Device ? std::vector<double>{1.0, 1.0} : std::vector<double>{};
+        place == ExpertResidency::Device ? std::vector<double>(ids.size(), 1.0)
+                                         : std::vector<double>{};
     auto model = mistral5::load(reader, artifact_path, place, {}, /*mtp*/ false, /*draft_head*/ false,
                                 /*vision*/ false, /*stream_vision*/ false, /*host_embedding*/ false,
                                 device, nullptr, expert_split, {}, dense_split);
@@ -151,6 +152,24 @@ int main() {
                 compare_rows("long decode step " + std::to_string(step), a, b, 1, domain);
                 next = argmax(row_of(b, 1, 0), domain);
             }
+        }
+
+        // Multi-chunk prompt: one layer runs both a full and a short row chunk in the same
+        // whole_run call, reusing the layer bank and clearing deferred peer state per chunk.
+        {
+            const auto bits = tokens(160, 9);
+            dense.reset(0);
+            whole.reset(0);
+            dense.forward(0, bits, 1);
+            whole.forward(0, bits, 1);
+            const auto a = host_logits(dense, 1), b = host_logits(whole, 1);
+            expect(identical(a, b, domain), "multi-chunk prompt logits are bit-identical");
+            const std::array<std::uint32_t, 1> slots{0};
+            const std::array<std::int32_t, 1> next{argmax(row_of(b, 1, 0), domain)};
+            dense.decode(slots, next);
+            whole.decode(slots, next);
+            compare_rows("multi-chunk prompt decode", host_logits(dense, 1),
+                         host_logits(whole, 1), 1, domain);
         }
 
         // Indexed attention past index_top: each rank selects positions from its own score and
