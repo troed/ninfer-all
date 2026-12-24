@@ -906,8 +906,12 @@ int run_bandwidth(int devices) {
         for (std::size_t b = a + 1; b < speed.size(); ++b) {
             const cudaDeviceProp& x = ctx.rank(a).props;
             const cudaDeviceProp& y = ctx.rank(b).props;
+            const std::size_t memory = std::max(x.totalGlobalMem, y.totalGlobalMem);
+            const std::size_t difference =
+                x.totalGlobalMem > y.totalGlobalMem ? x.totalGlobalMem - y.totalGlobalMem
+                                                    : y.totalGlobalMem - x.totalGlobalMem;
             const bool one_model = std::strncmp(x.name, y.name, sizeof(x.name)) == 0 &&
-                                   x.totalGlobalMem == y.totalGlobalMem &&
+                                   difference <= std::max(memory / 100, std::size_t(1) << 20) &&
                                    x.multiProcessorCount == y.multiProcessorCount &&
                                    x.major == y.major && x.minor == y.minor;
             if (one_model) {

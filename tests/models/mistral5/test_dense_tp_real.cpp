@@ -36,7 +36,7 @@ using namespace ninfer::dense_test;
 
 mistral5::Options make_options(bool dense_parallel, bool cuda_graphs) {
     mistral5::Options options;
-    options.max_context       = 512;
+    options.max_context       = 4096;
     options.sequences         = 2;
     options.prefill_chunk     = 128;
     options.lookup_tokens     = 4;
@@ -150,6 +150,31 @@ int main() {
                 const auto a = host_logits(dense, 1), b = host_logits(whole, 1);
                 compare_rows("long decode step " + std::to_string(step), a, b, 1, domain);
                 next = argmax(row_of(b, 1, 0), domain);
+            }
+        }
+
+        // Indexed attention past index_top: each rank selects positions from its own score and
+        // top buffers, peers sized for dense calls.
+        {
+            dense.reset(0);
+            whole.reset(0);
+            for (int index = 0; index < 16; ++index) {
+                const auto part = tokens(128, 100 + index);
+                dense.forward(0, part, 1);
+                whole.forward(0, part, 1);
+            }
+            expect(dense.position(0) == 2048 && whole.position(0) == 2048,
+                   "indexed dense prompt reaches the selection boundary");
+            std::int32_t next = argmax(row_of(host_logits(whole, 1), 1, 0), domain);
+            for (int step = 0; step < 4; ++step) {
+                const std::array<std::uint32_t, 1> slots{0};
+                const std::array<std::int32_t, 1> token{next};
+                dense.decode(slots, token);
+                whole.decode(slots, token);
+                const auto tested = host_logits(dense, 1), reference = host_logits(whole, 1);
+                compare_rows("indexed dense decode step " + std::to_string(step), tested,
+                             reference, 1, domain);
+                next = argmax(row_of(reference, 1, 0), domain);
             }
         }
 

@@ -880,8 +880,11 @@ struct Core {
                 reserve_at(r, dr.positions, kSpanChunks * sizeof(int));
                 reserve_at(r, dr.scratch, scratch_bytes(dense_tokens));
                 if (options.max_context > index_top) {
+                    // Rank 0 keeps full-call-scale dense buffers; a peer only runs dense
+                    // calls of at most kDenseTokens rows.
                     const std::size_t score_rows =
-                        std::max<std::size_t>(std::size_t(index_rows), dense_tokens);
+                        r == 0 ? std::max<std::size_t>(std::size_t(index_rows), dense_tokens)
+                               : dense_tokens;
                     reserve_at(r, dr.scores,
                                score_rows *
                                    std::size_t(kernels::index_stride(options.max_context)) *
@@ -2819,6 +2822,7 @@ struct Core {
         auto* results =
             reinterpret_cast<float*>((reinterpret_cast<std::uintptr_t>(tmp) + 15) / 16 * 16);
         const int* positions = static_cast<const int*>(dense_ranks.at(r).positions.p);
+        const int dense_rows = std::min(index_rows, kDenseTokens);
         for (std::size_t pi = 0; pi < parts.size(); ++pi) {
             const Part& part = parts[pi];
             kernels::Attention rows = a;
@@ -2832,7 +2836,7 @@ struct Core {
                 rows.idx_q += part.first * index_q;
             }
             kernels::attend<G>(rows, layer_cache(*part.sequence, r, l.state), positions + pi,
-                               limit, index_rows, results, part.n, on);
+                               limit, dense_rows, results, part.n, on);
         }
         dense_linear_on(r, l.out, a.out, dense_partial(r), hidden, aw, n, true);
     }
