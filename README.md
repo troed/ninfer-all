@@ -16,6 +16,15 @@ were **873.6** and **589.6 tokens/s**, respectively.
 **Use the BF16 n-gram table for quality.** [Load it into system RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)
 if you can spare 38.15 GiB. Otherwise, keep the default disk mode. See the [quality results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
 
+## Fork differences from upstream
+
+This repository is troed's fork of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). It tracks upstream and adds:
+
+- **Mistral 5 dense tensor parallelism.** With `--devices` and `--tensor-parallel` on Mistral 5 Nano or Flash, the dense GDN heads, attention query heads, shared/MLP rows and head rows of calls up to 64 tokens run on every GPU. Longer prompts, MTP and vision run on the first GPU. Each GPU keeps its own dense slices, compact recurrent state and attention-KV replica. Multi-GPU dense parallelism requires one GPU model and compute capability; it refuses `--fast-prefill`, `--tensor-parallel-prompt-partials` other than `fp32`, sealed KV caches, `--kv-page-budget`, mixed GPUs and infeasible `--tensor-split`.
+- **Mistral 5 disabled-thinking template.** When thinking is disabled, the chat template closes an empty thinking block instead of producing malformed output.
+
+Measured on three RTX A2000 12 GB cards with host experts and MTP on, dense tensor parallelism lifted short-prompt decode by 38.8% and three-request aggregate throughput by 43.4% over the same build without dense parallelism (about 58% decode and 22–30% aggregate over the earlier MTP-off production baseline). Prefill is about 10% slower than that MTP-off baseline; that trade was accepted for decode and concurrency. The extra dense weights and per-GPU KV replicas also shrink the server's shared context pool from 786,432 to 601,600 positions, still enough for two full 262,144-token contexts. Long prompts keep the first GPU's whole dense path. Canonical parity outputs are byte-identical to single-GPU inference; a short fixed-parity greedy prompt can diverge after 64 reasoning tokens.
+
 <details>
 <summary><b>Qwen4 and Qwen3.8 on RTX 4090 and 5090</b> — peak and median decode speed with drafting on</summary>
 
