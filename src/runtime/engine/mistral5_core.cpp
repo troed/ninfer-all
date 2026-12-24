@@ -142,6 +142,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument(
             "Mistral 5 runs without mapped misses, prefill buffers or an adaptive cache");
     }
+    if (hybrid.expert_fxs && hybrid.lock_cache) {
+        throw std::invalid_argument(
+            "Mistral 5: --expert-fxs and --expert-lock are mutually exclusive");
+    }
+    if (hybrid.expert_fxs && options.expert_residency != ExpertResidency::Host) {
+        throw std::invalid_argument("Mistral 5: --expert-fxs requires --expert-residency host");
+    }
     if (hybrid.experts_per_token.value_or(1) > std::uint32_t(most_selected)) {
         throw std::invalid_argument("Mistral 5 routes 1 to 16 experts a token");
     }
@@ -231,11 +238,15 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         }
     }
     auto model = load(reader, options.artifact_path, options.expert_residency,
-                      {.files_after_bytes  = hybrid.host_bytes,
+                      {.files_after_bytes  = hybrid.expert_fxs ? std::optional<std::uint64_t>{0}
+                                                                : hybrid.host_bytes,
                        .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
-                       .locked_after_bytes = hybrid.locked_bytes},
+                       .locked_after_bytes = hybrid.expert_fxs ? std::optional<std::uint64_t>{0}
+                                                                : hybrid.locked_bytes},
                       mtp, draft_head, options.enable_vision, stream_vision, host_embedding,
-                      device, &options.startup_observer, split, counts, dense_split);
+                      device, &options.startup_observer, split, counts, dense_split,
+                      hybrid.routing_profile, options.expert_cache_bytes, options.max_context,
+                      hybrid.expert_fxs);
     device.synchronize();
     materialize.complete();
     // --lora: the adapters' directions for the executor, and what the frontend resolves a
@@ -294,6 +305,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.experts_per_token = hybrid.experts_per_token.value_or(0);
     run.holds = options.structured_output;
     run.expert_cache_bytes = options.expert_cache_bytes;
+    run.expert_lock        = hybrid.lock_cache;
+    run.expert_fxs         = hybrid.expert_fxs;
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
     run.disk               = {hybrid.mirror, hybrid.direct};

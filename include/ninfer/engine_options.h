@@ -568,6 +568,14 @@ struct HybridExpertOptions {
     // fall back to one when half the free memory does not hold them.
     std::uint32_t prefill_buffers = 0;
     bool adaptive_cache = false;
+    // Mistral 5 Nano host experts: the routing profile's experts that ExpertPinning left out of
+    // host memory because the device cache would hold them keep their cache slot for good, so no
+    // later miss evicts one and reads it back from the artifact's files.
+    bool lock_cache = false;
+    // Mistral 5 Nano host experts: exclusive VRAM<->pinned host slot swap; every expert lives in
+    // the persistent cache or a host slot, never both, and bank-sized working buffers stay out of
+    // the cache. Requires host residency; mutually exclusive with lock_cache.
+    bool expert_fxs = false;
     std::filesystem::path routing_profile; // initial per-layer expert counts for this artifact
     std::filesystem::path record_profile; // write accumulated counts at request boundaries
     // Disk experts: a directory on a second drive holding byte-identical copies of the artifact's

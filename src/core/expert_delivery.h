@@ -103,6 +103,16 @@ struct ExpertDeliveryOptions {
     // keep_free_bytes free after physical allocation rounding.
     std::optional<std::uint64_t> cache_bytes;
     std::uint64_t keep_free_bytes = 512ULL << 20;
+    // prime(): a profile expert placed in a slot that has no complete host copy (pinned or locked)
+    // keeps the slot: the tier never takes it as a victim.
+    bool lock_primed = false;
+    // Mistral 5 host experts: exclusive VRAM<->pinned host slot residency. Each rank's delivery
+    // builds a raw pinned host slot pool at prime() for the experts its persistent cache leaves
+    // out, keeps every expert in exactly one of the cache or a host slot, and on a narrow miss
+    // writes a cold victim out (D2H) while copying the needed expert in (H2D). Wide calls fill
+    // their banks from host slots, so steady calls read no artifact file bytes. Bank lending is
+    // not used under FXS. Host placement only; mutually exclusive with lock_primed.
+    bool fxs = false;
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
     std::string residents;
@@ -164,6 +174,8 @@ struct ExpertDeliveryStats {
     std::uint64_t lent_admissions = 0, lent_evictions = 0;
     // Host-to-device expert bytes (misses and prefetches); device copies from a bank into the cache.
     std::uint64_t read_bytes = 0, copied_bytes = 0, promoted_bytes = 0;
+    // FXS swaps: a victim written from VRAM to a pinned host slot, and the D2H bytes written.
+    std::uint64_t fxs_swaps = 0, fxs_d2h_bytes = 0;
     double service_seconds = 0;
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
@@ -186,6 +198,8 @@ struct ExpertDeliveryStats {
     now.read_bytes -= start.read_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
+    now.fxs_swaps -= start.fxs_swaps;
+    now.fxs_d2h_bytes -= start.fxs_d2h_bytes;
     now.service_seconds -= start.service_seconds;
     return now;
 }
@@ -209,6 +223,8 @@ struct ExpertDeliveryStats {
     a.read_bytes += b.read_bytes;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
+    a.fxs_swaps += b.fxs_swaps;
+    a.fxs_d2h_bytes += b.fxs_d2h_bytes;
     a.service_seconds += b.service_seconds;
     return a;
 }

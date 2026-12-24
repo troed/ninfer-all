@@ -3665,6 +3665,8 @@ RuntimeStats SequenceCore<Instance>::runtime_stats() const {
     const auto memory = impl_->instance.executor->memory().experts;
     stats.experts.slots = memory.cache_slots + memory.lent_slots;
     stats.experts.transferred_bytes = experts.copied_bytes;
+    stats.experts.fxs_swaps = experts.fxs_swaps;
+    stats.experts.fxs_d2h_bytes = experts.fxs_d2h_bytes;
     return stats;
 }
 

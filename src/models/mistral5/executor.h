@@ -38,6 +38,8 @@ struct Options {
     // images of the same state share them in the context cache (--host-cache-sharing).
     bool image_blocks{};
     std::optional<std::uint64_t> expert_cache_bytes;
+    bool expert_lock{}; // ExpertDeliveryOptions::lock_primed
+    bool expert_fxs{}; // ExpertDeliveryOptions::fxs
     std::optional<ExpertRouteCounts> profile;
     // The share of a narrow call's missing experts copied to the GPU while CPU threads compute the
     // rest (cpu_experts.h). Unset: each call splits its misses by measured CPU and bus speeds.
