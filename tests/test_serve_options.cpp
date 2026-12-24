@@ -519,6 +519,14 @@ int main() {
                           (8192ULL << 20) &&
                           !parse({"ninfer-serve", "model.ninfer"}).hybrid_experts.locked_bytes,
                       "server did not preserve --expert-locked-mib");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host",
+                             "--expert-lock"}).hybrid_experts.lock_cache &&
+                          !parse({"ninfer-serve", "model.ninfer"}).hybrid_experts.lock_cache,
+                      "server did not preserve --expert-lock");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host",
+                             "--expert-fxs"}).hybrid_experts.expert_fxs &&
+                          !parse({"ninfer-serve", "model.ninfer"}).hybrid_experts.expert_fxs,
+                      "server did not preserve --expert-fxs");
     {
         bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--expert-locked-mib", "-1"}); }

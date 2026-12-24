@@ -36,7 +36,9 @@ void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& de
         const std::uint64_t weights = plan.device_capacity(rank);
         cache += free > weights ? (free - weights) / 2 : 0;
     }
-    cache = std::min(cache, options.cache_bytes.value_or(cache));
+    // An explicit cache (--expert-cache-mib, or a family's own sizing like Mistral 5's) is the
+    // figure to skip: the half-of-free estimate above only stands in for one.
+    if (options.cache_bytes) { cache = *options.cache_bytes; }
     for (const auto& [layer, expert] : pinning_order(*profile, cache / (bytes / count))) {
         const ExpertPieces& pieces = experts[layer][expert];
         plan.pinned_pieces.insert(plan.pinned_pieces.end(), pieces.begin(), pieces.end());

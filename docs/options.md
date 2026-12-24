@@ -242,6 +242,18 @@ Host or disk experts with a CPU share: `1..256` CPU threads including the caller
 
 Qwen3.8-Flash-Next only: replace cold cached experts between calls; changes the CPU/GPU arithmetic partition.
 
+#### `--expert-lock`
+
+**Default** off
+
+Mistral 5 Nano host experts: profile experts that the pinned block left to the device cache keep their cache slot, so a later miss does not evict one and read it back from the artifact's files.
+
+#### `--expert-fxs`
+
+**Default** off
+
+Mistral 5 Nano host experts (`--expert-residency host` only, and not with `--expert-lock`): exclusive VRAM↔pinned host slot residency. At startup the delivery builds a raw pinned host slot pool for the experts the device cache leaves out and keeps every expert in either a cache slot or a host slot; a narrow-call miss swaps a cold SLRU victim out to a host slot (D2H) while copying the needed expert in (H2D), so cached experts are not duplicated in host RAM and steady decode and wide prompts read no artifact file bytes. `--expert-host-mib` and `--expert-locked-mib` do not apply; the host slots are sized from the cache and its layer-bank complement. Each expert-parallel delivery rank builds its own host pool. The expert cache stays elastic: shrinking moves evicted experts into host slots and growing returns slots to the cache without losing bytes.
+
 #### `--expert-profile`
 
 `--expert-profile PATH` · **Default** embedded v4 counts, then the family profile if available

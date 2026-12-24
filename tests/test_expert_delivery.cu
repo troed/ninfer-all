@@ -465,7 +465,7 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
 // moves: a miss takes a slot only from the coldest experts as the last pass ended, and no pass has
 // ended since prime(), so both calls routing experts 8 and 9 miss them.
 int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
-                  const std::filesystem::path& path) {
+                  const std::filesystem::path& path, bool lock = false) {
     Fixture fixture(disk, path);
     ExpertDeliveryOptions options;
     options.copy_kernel = copy_kernel;
@@ -473,6 +473,7 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
     options.pair_capacity = kPairs;
     options.cache_bytes   = 6ULL << 20;
     options.top_k         = top_k;
+    options.lock_primed   = lock;
     options.tier          = {.every = 4, .decay = 0.75F, .min_gain = 1.5F, .gain_ratio = 1.5F};
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     // Expert e < 8 routed 100 - e times: a layer holds its lowest experts, the highest of them
@@ -521,16 +522,17 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
     visited.copy_to_host(&count, 8);
     // Every layer holds about as many slots as any other; the call routing 0 and 1 keeps theirs.
     const std::uint64_t per_layer = primed.cache_slots / kLayers;
-    const bool placed = top_k != 0 ? settled.admissions >= 2 && answered.hits == 2 &&
+    const bool moves  = top_k != 0 && !(lock && disk);
+    const bool placed = moves ? settled.admissions >= 2 && answered.hits == 2 &&
                                          answered.misses == 0
                                    : settled.admissions == 0 && answered.hits == 0 &&
                                          answered.misses == 2;
     const bool ok = !bad && count == 4ULL * kPairs && per_layer >= 4 && per_layer < 8 &&
                     settled.hits == 2 && settled.misses == 0 && first.misses == 2 &&
                     first.admissions == 0 && placed;
-    std::printf("%s prompt settle top_k=%u bad=%llu pairs=%llu slots=%u settled %llu, first reply "
-                "admitted %llu, next reply hits=%llu misses=%llu %s\n",
-                disk_label(disk), top_k, bad, count, primed.cache_slots,
+    std::printf("%s prompt settle top_k=%u lock=%d bad=%llu pairs=%llu slots=%u settled %llu, first "
+                "reply admitted %llu, next reply hits=%llu misses=%llu %s\n",
+                disk_label(disk), top_k, int(lock), bad, count, primed.cache_slots,
                 (unsigned long long)settled.admissions, (unsigned long long)first.admissions,
                 (unsigned long long)answered.hits, (unsigned long long)answered.misses,
                 ok ? "PASS" : "FAIL");
@@ -1407,6 +1409,175 @@ int alignment(DeviceContext& device) {
     return failures ? 1 : 0;
 }
 
+// FXS exclusive VRAM<->host swap: the delivery builds a raw pinned host slot pool for the
+// experts its profile leaves outside the persistent cache, primed experts run from GPU slots,
+// narrow misses swap a cold victim out (D2H) and the needed expert in (H2D) with no steady file
+// reads, wide calls fill their banks from host slots, and elastic shrink/grow move experts
+// between the cache and host slots without losing bytes. A captured graph replays the narrow
+// passes with a CPU share; every pair's bytes are checked against the fixture's signature.
+int fxs_exclusive(DeviceContext& device, const std::filesystem::path& path) {
+    if (vmm::granularity(device.device) == 0) { return 0; }
+    Fixture fixture(true, path, 0); // equal blob sizes across layers -> one pool
+    class Echo final : public ExpertCpuProducts {
+    public:
+        bool supports(std::size_t) const override { return true; }
+        Done compute(const Work& work) override {
+            auto* out          = reinterpret_cast<std::int32_t*>(work.products);
+            const auto* inputs = reinterpret_cast<const std::int32_t*>(work.inputs);
+            for (std::size_t p = 0; p < work.ids.size(); ++p) {
+                out[p] = -1;
+                if (inputs[p] != work.ids[p]) { ++bad; }
+                for (std::size_t i = 0; i < work.experts.size(); ++i) {
+                    if (work.experts[i] == work.ids[p]) { out[p] = work.ids[p]; }
+                }
+            }
+            for (std::size_t i = 0; i < work.experts.size(); ++i) {
+                for (int b = 0; b < 2; ++b) {
+                    const auto bytes = b ? kDown : kGu;
+                    const auto* data =
+                        reinterpret_cast<const unsigned char*>(work.blobs[i][std::size_t(b)]);
+                    for (const std::uint64_t at : {std::uint64_t(0), bytes / 2, bytes - 1}) {
+                        if (data[at] != signature(int(work.layer), work.experts[i], b, at)) {
+                            ++bad;
+                        }
+                    }
+                }
+            }
+            ++calls;
+            return {work.ids.size() * 4, 1.0};
+        }
+        std::uint64_t bad = 0, calls = 0;
+    } echo;
+
+    ExpertDeliveryOptions options;
+    options.copy_kernel       = copy_kernel;
+    options.pair_capacity     = kPairs;
+    options.top_k             = 4;
+    options.cache_bytes       = 8ULL << 20;
+    options.elastic           = true;
+    options.lend_banks        = false;
+    options.fxs               = true;
+    options.cpu.products      = &echo;
+    options.cpu.input_bytes   = kPairs * 4;
+    options.cpu.product_bytes = kPairs * 4;
+    options.cpu.share         = 0.25;
+    options.cpu.threads       = 2;
+    ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+
+    std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts));
+    for (int l = 0; l < kLayers; ++l) {
+        for (int e = 0; e < kExperts; ++e) { profile[std::size_t(l)][std::size_t(e)] = 100 - e; }
+    }
+    delivery.prime(&profile);
+    const auto primed = delivery.memory();
+    const std::uint64_t all_expert_bytes = kLayers * kExperts * (kGu + kDown);
+
+    DeviceBuffer ids(kPairs * 4), failures(8), visited(8), cpu_pairs(8);
+    failures.fill();
+    visited.fill();
+    cpu_pairs.fill();
+    const auto pass = [&](bool with_cpu) {
+        for (int l = 0; l < kLayers; ++l) {
+            const auto* id = static_cast<const std::int32_t*>(ids.p);
+            const ExpertDelivery::Input input{id, kPairs * 4};
+            const auto call =
+                with_cpu ? delivery.begin(l, id, kPairs, device.stream, {&input, 1})
+                         : delivery.begin(l, id, kPairs, device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.cached_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 0);
+            delivery.await(device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 0);
+            if (with_cpu) {
+                partition<<<kPairs / 256, 256, 0, device.stream>>>(
+                    id, call.cached_ids, call.missing_ids,
+                    static_cast<const std::int32_t*>(call.products), call.cpu, kPairs,
+                    static_cast<unsigned long long*>(failures.p),
+                    static_cast<unsigned long long*>(cpu_pairs.p));
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+    std::vector<std::int32_t> routes(kPairs);
+    const auto route = [&](int first, int count) {
+        for (int p = 0; p < kPairs; ++p) { routes[p] = (first + p % count) % kExperts; }
+        ids.copy_from_host(routes.data(), ids.bytes);
+    };
+    route(0, 4);
+    pass(true);
+    delivery.drain();
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(device.stream, cudaStreamCaptureModeThreadLocal));
+    pass(true);
+    CUDA_CHECK(cudaStreamEndCapture(device.stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+    const auto before_decode = delivery.stats();
+    for (int iter = 0; iter < 16; ++iter) {
+        route((iter * 3) % kExperts, 5);
+        CUDA_CHECK(cudaGraphLaunch(exec, device.stream));
+        delivery.drain();
+    }
+    const auto decode_delta = delivery.stats() - before_decode;
+
+    route(0, kExperts);
+    const auto before_wide = delivery.stats();
+    pass(false);
+    delivery.drain();
+    const auto wide_delta = delivery.stats() - before_wide;
+
+    const auto granule = vmm::granularity(device.device);
+    const auto before_shrink = delivery.stats();
+    const std::uint64_t freed = delivery.shrink_cache(granule);
+    const auto shrunk = delivery.memory();
+    route(2, 5);
+    CUDA_CHECK(cudaGraphLaunch(exec, device.stream));
+    delivery.drain();
+    const auto shrink_delta = delivery.stats() - before_shrink;
+    const std::uint64_t grown = delivery.grow_cache();
+    const auto regrown = delivery.memory();
+    route(9, 5);
+    CUDA_CHECK(cudaGraphLaunch(exec, device.stream));
+    delivery.drain();
+
+    delivery.invalidate();
+    delivery.prime(&profile);
+    const auto before_reprime = delivery.stats();
+    route(1, 5);
+    CUDA_CHECK(cudaGraphLaunch(exec, device.stream));
+    delivery.drain();
+    const auto reprime_delta = delivery.stats() - before_reprime;
+
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+
+    unsigned long long bad = 0;
+    failures.copy_to_host(&bad, 8);
+    const bool ok = !bad && !echo.bad && echo.calls != 0 && primed.cache_slots > 0 &&
+                    primed.cache_slots < std::uint32_t(kLayers * kExperts) &&
+                    primed.pinned_bytes > 0 &&
+                    delivery.stats().read_bytes >= all_expert_bytes &&
+                    decode_delta.fxs_swaps > 0 && decode_delta.fxs_d2h_bytes > 0 &&
+                    decode_delta.read_bytes == 0 && wide_delta.read_bytes == 0 &&
+                    wide_delta.copied_bytes > 0 && freed != 0 &&
+                    shrunk.cache_slots < primed.cache_slots && grown != 0 &&
+                    regrown.cache_slots == primed.cache_slots &&
+                    shrink_delta.read_bytes == 0 && reprime_delta.read_bytes == 0;
+    std::printf("fxs exclusive bad=%llu echo_bad=%llu swaps=%llu d2h_bytes=%llu "
+                "decode_read=%llu wide_read=%llu shrunk_slots=%u grown_slots=%u %s\n",
+                bad, (unsigned long long)echo.bad, (unsigned long long)decode_delta.fxs_swaps,
+                (unsigned long long)decode_delta.fxs_d2h_bytes,
+                (unsigned long long)decode_delta.read_bytes,
+                (unsigned long long)wide_delta.read_bytes, shrunk.cache_slots,
+                regrown.cache_slots, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1453,6 +1624,7 @@ int main(int argc, char** argv) {
             failures += tier_policy(device);
             failures += slot_pools(device);
             failures += alignment(device);
+            failures += fxs_exclusive(device, path);
             for (bool disk : {false, true}) {
                 for (auto cache : {0ULL, 6ULL << 20, 64ULL << 20}) {
                     failures += run(device, disk, cache, path);
@@ -1468,6 +1640,7 @@ int main(int argc, char** argv) {
                 failures += span_prefetch(device, disk, path);
                 failures += lent_landing(device, disk, path);
                 for (const std::uint32_t top_k : {0U, 8U}) { failures += prompt_settle(device, disk, top_k, path); }
+                failures += prompt_settle(device, disk, 8, path, true);
             }
             // Disk experts read directly (into the host window), from a drive mirror, and both.
             for (const auto& reads : {ExpertDiskReads{{}, ExpertDirect::On, true},

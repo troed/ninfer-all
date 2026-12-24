@@ -4,10 +4,12 @@
 #include "core/qtype.h"
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
+#include "models/expert_pinning.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -451,7 +453,10 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                                const StartupObserver* observer,
                                std::span<const double> expert_split,
                                const ExpertRouteCounts& expert_counts,
-                               std::span<const double> dense_split) {
+                               std::span<const double> dense_split,
+                               const std::filesystem::path& routing_profile,
+                               std::optional<std::uint64_t> expert_cache_bytes,
+                               std::uint32_t max_context, bool expert_fxs) {
     constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     constexpr const char* pattern = G::pattern;
     constexpr int count = int(sizeof(G::pattern)) - 1;
@@ -970,8 +975,60 @@ std::unique_ptr<Model> load_as(const artifact::Reader& reader, const std::filesy
                               .input      = latent,
                               .gated      = false,
                               .down_tiles = G::down_tiles});
-    out.backing = artifact::materialize(reader, std::move(binder).finish(), device, observer,
-                                        nullptr, materialize);
+    auto plan = std::move(binder).finish();
+    if (placement == ExpertResidency::Host && expert_fxs) {
+        // FXS builds one raw pinned host slot pool per delivery rank at prime() for the experts
+        // its persistent cache leaves out; the materializer keeps every host expert in the
+        // artifact's files, and prime() reads each host slot once.
+        std::fprintf(stderr,
+                     "Mistral 5: FXS exclusive host slots are built by the expert delivery; "
+                     "--expert-host-mib and --expert-locked-mib do not apply\n");
+    } else if (placement == ExpertResidency::Host) {
+        // The device cache the pinning may assume, since it leaves those experts out of host
+        // memory: what is free after the plan's device weights, less what the executor then takes
+        // (KV, workspace, the layer banks and the cache's reserve). Each device of dense or expert
+        // parallelism holds a delivery and a cache of its own, so the assumed slots are summed.
+        std::optional<std::uint64_t> assumed;
+        if (expert_cache_bytes) {
+            // --expert-cache-mib is a budget on each GPU.
+            assumed = *expert_cache_bytes * device.size();
+        } else {
+            // Single device, measured on an RTX 3090: the fixed part (workspace, the layer banks,
+            // the cache's reserve) and the sequence state that grows with the context (5248 bytes a
+            // token and 54 MiB were 382 MiB at 64K tokens and 1366 MiB at 256K). Each further
+            // delivery rank adds its own reserve and workspace, but the layer banks together stay
+            // one layer's experts; measured on the three-rank host setup, 800 MiB a further rank
+            // keeps the estimate just under the cache the executor gives them.
+            constexpr std::uint64_t kFixed = 5304ULL << 20, kStateBytesPerToken = 5248;
+            constexpr std::uint64_t kPerExtraRank = 800ULL << 20;
+            const std::uint64_t after =
+                kFixed + kStateBytesPerToken * max_context +
+                (device.size() > 1 ? (device.size() - 1) * kPerExtraRank : 0);
+            std::uint64_t total = 0, free_total = 0, planned_total = 0;
+            for (std::size_t rank = 0; rank < device.size(); ++rank) {
+                const ScopedDeviceRank bound(device, rank);
+                std::size_t free = 0, total_bytes = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free, &total_bytes));
+                const std::uint64_t planned = plan.device_capacity(rank);
+                free_total += free;
+                planned_total += planned;
+            }
+            if (free_total > planned_total + after) {
+                total = free_total - planned_total - after;
+            }
+            assumed = total;
+            std::fprintf(stderr,
+                         "Mistral 5: pinning assumes a %.0f MiB expert cache across %zu device(s) "
+                         "(%.0f MiB free, %.0f MiB of device weights planned)\n",
+                         double(*assumed) / 1048576, device.size(),
+                         double(free_total) / 1048576, double(planned_total) / 1048576);
+        }
+        // The most routed experts first across every layer, not the artifact's first banks whole.
+        order_pinned_experts(plan, device, reader, "mistral5", stored.pieces(),
+                             {.profile = routing_profile, .cache_bytes = assumed});
+    }
+    out.backing = artifact::materialize(reader, std::move(plan), device, observer, nullptr,
+                                        materialize);
     for (const auto& [slot, id] : pending) { *slot = out.backing.device_parent(id).data; }
     for (const auto& [matrix, id] : mxfp8) {
         const auto& parent = out.backing.device_parent(id);
@@ -1115,11 +1172,15 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             DeviceContext& device,
                             const StartupObserver* observer, std::span<const double> expert_split,
                             const ExpertRouteCounts& expert_counts,
-                            std::span<const double> dense_split) {
+                            std::span<const double> dense_split,
+                            const std::filesystem::path& routing_profile,
+                            std::optional<std::uint64_t> expert_cache_bytes,
+                            std::uint32_t max_context, bool expert_fxs) {
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
     return as(reader, path, placement, materialize, mtp, draft_head, vision, stream_vision,
-              host_embedding, device, observer, expert_split, expert_counts, dense_split);
+              host_embedding, device, observer, expert_split, expert_counts, dense_split,
+              routing_profile, expert_cache_bytes, max_context, expert_fxs);
 }
 
 } // namespace ninfer::models::mistral5

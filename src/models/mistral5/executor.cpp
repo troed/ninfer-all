@@ -1088,6 +1088,9 @@ struct Core {
             // fewer admissions, 2-3% fewer bytes copied. Flash keeps 95%: not measured.
             if constexpr (std::is_same_v<G, Nano>) { transport.tier.decay = 0.5F; }
             transport.cache_bytes   = options.expert_cache_bytes;
+            transport.lock_primed   = options.expert_lock;
+            transport.fxs           = options.expert_fxs;
+            if (transport.fxs) { transport.lend_banks = false; }
             // A growing cache's next positions come from the headroom before the expert cache has
             // to give memory back.
             transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);

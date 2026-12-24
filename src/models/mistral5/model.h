@@ -136,6 +136,9 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
                             const StartupObserver* observer,
                             std::span<const double> expert_split = {},
                             const ExpertRouteCounts& expert_counts = {},
-                            std::span<const double> dense_split     = {});
+                            std::span<const double> dense_split     = {},
+                            const std::filesystem::path& routing_profile = {},
+                            std::optional<std::uint64_t> expert_cache_bytes = std::nullopt,
+                            std::uint32_t max_context = 0, bool expert_fxs = false);
 
 } // namespace ninfer::models::mistral5

@@ -1341,6 +1341,9 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
              monotonic_delta(experts_then.cache_grown_bytes, experts_now.cache_grown_bytes)},
             {"cache_released_bytes",
              monotonic_delta(experts_then.cache_released_bytes, experts_now.cache_released_bytes)},
+            {"fxs_swaps", monotonic_delta(experts_then.fxs_swaps, experts_now.fxs_swaps)},
+            {"fxs_d2h_bytes",
+             monotonic_delta(experts_then.fxs_d2h_bytes, experts_now.fxs_d2h_bytes)},
             {"slots", experts_now.slots}};
     }
     record["engine_recoveries"] =

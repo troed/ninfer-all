@@ -183,6 +183,8 @@ struct ExpertResidencyStats {
     std::uint64_t cache_read_bytes     = 0;
     std::uint64_t cache_grown_bytes    = 0;
     std::uint64_t cache_released_bytes = 0;
+    std::uint64_t fxs_swaps            = 0;
+    std::uint64_t fxs_d2h_bytes        = 0;
 };
 
 } // namespace ninfer
