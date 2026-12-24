@@ -553,6 +553,8 @@ int main() {
                 {"raw_tokens", tokens_text(raw.generated_token_ids)}}.dump()
                       << std::endl;
         }
+        // Release the single-device Engine's GPU allotment before the flagged Engine builds.
+        single_engine.reset();
 
         EngineOptions flags = single;
         flags.tensor_parallel_prompt_partials = TensorParallelPartials::Bf16;
