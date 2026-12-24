@@ -79,7 +79,7 @@ struct Caches {
 
 struct RankStorage {
     Caches kv;
-    DeviceBuffer recurrence, checkpoint, held, branch;
+    DeviceBuffer recurrence, checkpoint, held;
     DeviceBuffer residual, update, extra, latent, head_part, positions, scratch, scores, top;
 };
 
@@ -138,6 +138,9 @@ struct Core {
     std::vector<RankStorage> dense_ranks; // global dense buffers per rank
     DeviceBuffer full_recurrence; // rank 0's full-head target GDN states for whole calls
     std::vector<DeviceBuffer> verification_trails; // by rank
+    // Each rank's branch save buffer, shared by the sequences (forward_branches() serializes the
+    // slots), so a per-rank workspace does not multiply with --max-concurrency.
+    std::vector<DeviceBuffer> branch_buffers;
     Blas blas;
     // Beside an automatic cache of host or disk experts the attention caches grow with their
     // sequences, and the expert cache is elastic (ExpertDeliveryOptions::elastic): it gives memory
@@ -191,7 +194,11 @@ struct Core {
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
     DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
-    DeviceBuffer router, weights, branch, routing;
+    DeviceBuffer router, weights, routing;
+    // Rank 0's decoded words and cuBLAS workspace for the dense path's expert branch on side.stream
+    // (device experts only; a host/disk delivery serves rank 0's main stream).
+    DeviceBuffer expert_workspace, expert_words, expert_products32;
+    std::unique_ptr<Blas> expert_blas;
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
@@ -202,11 +209,17 @@ struct Core {
     // rows beside its own before combine(): every pair's row is the one a single device computes.
     // A hot placement (Model::owners) first numbers the routes in its order (`place`).
     struct Peer {
-        cudaStream_t stream = nullptr; // expert work; under dense TP the peer's one stream
-        cudaStream_t dense  = nullptr; // dense TP's stream (aliases `stream` under dense TP)
+        cudaStream_t stream = nullptr; // expert work
+        cudaStream_t dense  = nullptr; // dense TP's stream
         // Its CPU share of a narrow call's misses (outlives `delivery`, whose service calls it).
         std::unique_ptr<CpuExperts> cpu;
         std::unique_ptr<ExpertDelivery> delivery;
+        // Dense TP's deferred delivery call: begin() and cached pairs are queued on `stream`
+        // beside dense work; await() and the missing pairs follow on `dense` after joining.
+        bool expert_pending = false;
+        ExpertDelivery::Call expert_call;
+        const int* expert_ids = nullptr;
+        const B* expert_x     = nullptr;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
         // Dense tensor parallelism on this rank: its own projection resources and decoded words,
         // plus its staging region of the output head on rank 0.
@@ -275,7 +288,7 @@ struct Core {
     // Dense tensor parallelism's stream fork and joins: rank 0's dense stream forks every peer's
     // dense stream and joins it back; state copies record a join event per peer.
     Mark dense_fork;
-    std::vector<std::unique_ptr<Mark>> peer_dense_join, state_join;
+    std::vector<std::unique_ptr<Mark>> peer_dense_join, peer_expert_join, state_join;
     std::unique_ptr<TensorParallelExchange> dense_exchange;
     std::vector<std::unique_ptr<StageLink>> down_links, up_links; // by destination peer rank
     std::vector<std::size_t> down_slots, up_slots;
@@ -533,7 +546,7 @@ struct Core {
                 "--fast-prefill");
         }
         peer_mems.assign(device.size(), Memory{});
-        rank_kv_fixed.assign(rank_count(), 0);
+        rank_kv_fixed.assign(device.size(), 0);
         auto note_workspace = [&](std::size_t r, std::size_t bytes) {
             if (r == 0) {
                 memory.workspace_bytes += bytes;
@@ -544,19 +557,18 @@ struct Core {
         if (replicated()) {
             peers.resize(device.size());
             peer_dense_join.resize(device.size());
+            peer_expert_join.resize(device.size());
             state_join.resize(device.size());
             peer_blas.resize(device.size());
             dense_ranks.resize(device.size());
             for (std::size_t r = 1; r < device.size(); ++r) {
                 RankBinding bind(device, r);
                 Peer& peer = peers[r];
-                // A dense-TP peer runs its dense and expert work on one stream: a replayed CUDA
-                // Graph with a branch beside a device-side expert-delivery wait can leave the
-                // service's copies behind that wait unfinished.
                 CUDA_CHECK(cudaStreamCreateWithFlags(&peer.dense, cudaStreamNonBlocking));
-                peer.stream        = peer.dense;
-                peer_dense_join[r] = std::make_unique<Mark>();
-                state_join[r]      = std::make_unique<Mark>();
+                CUDA_CHECK(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+                peer_dense_join[r]  = std::make_unique<Mark>();
+                peer_expert_join[r] = std::make_unique<Mark>();
+                state_join[r]       = std::make_unique<Mark>();
             }
         }
         if (options.trail_rows) {
@@ -591,8 +603,6 @@ struct Core {
                                            rank_stream(r)));
                 rs.checkpoint = DeviceBuffer(rs.recurrence.bytes);
                 if (options.holds) { rs.held = DeviceBuffer(rs.recurrence.bytes); }
-                rs.branch = DeviceBuffer(recurrence_bytes(r));
-                note_workspace(r, rs.branch.bytes);
                 rs.kv.bytes = (r == 0 ? position_bytes() : position_bytes(model.target_attention)) *
                               context_rows;
                 if (r == 0) {
@@ -639,10 +649,16 @@ struct Core {
                     memory.kv_bytes += fixed + (pages ? 0 : rs.kv.bytes);
                     kv_fixed += fixed + (growing || pages ? 0 : rs.kv.bytes);
                 } else {
-                    peer_mems[r].kv_bytes += fixed + (growing ? 0 : rs.kv.bytes);
+                    peer_mems[r].kv_bytes += fixed + rs.kv.bytes;
                     rank_kv_fixed[r] += fixed + (growing ? 0 : rs.kv.bytes);
                 }
             }
+        }
+        branch_buffers.resize(rank_count());
+        for (std::size_t r = 0; r < rank_count(); ++r) {
+            RankBinding bind(device, r);
+            branch_buffers[r] = DeviceBuffer(recurrence_bytes(r));
+            note_workspace(r, branch_buffers[r].bytes);
         }
         if (pages) {
             pages->require_sequence("Mistral 5");
@@ -763,8 +779,32 @@ struct Core {
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
         if (ahead && !ahead->active()) { ahead.reset(); }
-        if (!replicated() && m.banks.empty() && n >= 64) { // fork_experts() needs room in `scratch`
+        if (replicated() || (m.banks.empty() && n >= 64)) { // dense TP streams / fork_experts()
             CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
+        }
+        if (replicated() && m.banks.empty() && side.stream) {
+            // Rank 0's device-expert branch runs on side.stream beside its dense stream, so it has
+            // its own cuBLAS handle, workspace and decoded router/compress rows.
+            RankBinding bind(device, 0);
+            expert_blas = std::make_unique<Blas>();
+            reserve_at(0, expert_workspace, 8U << 20);
+            check_blas(cublasSetStream(expert_blas->handle, side.stream));
+            check_blas(cublasSetWorkspace(expert_blas->handle, expert_workspace.p,
+                                          expert_workspace.bytes));
+            if (!tensor_cores) {
+                reserve_at(0, expert_products32, kernels::product_space * sizeof(float));
+            }
+            if (m.coded) {
+                std::int64_t coded_values = 0;
+                for (const Layer& l : model.layers) {
+                    for (const Matrix* w : {&l.router, &l.compress}) {
+                        if (w->encoded()) { coded_values = std::max(coded_values, w->values); }
+                    }
+                }
+                if (coded_values > 0) {
+                    reserve_at(0, expert_words, std::size_t(coded_values) * sizeof(B));
+                }
+            }
         }
         if (const auto& lora = options.lora) {
             if (lora->sites.size() != model.layers.size() || lora->adapters == 0 ||
@@ -1099,6 +1139,10 @@ struct Core {
 
     ~Core() {
         if (growing || replicated()) { (void)ninfer::wait_for_stream(stream); }
+        if (side.stream) {
+            RankBinding bind(device, 0);
+            (void)ninfer::wait_for_stream(side.stream);
+        }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
             if (!peer.stream && !peer.dense) { continue; }
@@ -1118,6 +1162,7 @@ struct Core {
             peer.words           = {};
             peer.products32      = {};
             if (r < peer_dense_join.size()) { peer_dense_join[r].reset(); }
+            if (r < peer_expert_join.size()) { peer_expert_join[r].reset(); }
             if (r < state_join.size()) { state_join[r].reset(); }
             if (r < dense_ranks.size()) { dense_ranks[r] = RankStorage{}; }
             if (r < verification_trails.size()) { verification_trails[r] = DeviceBuffer{}; }
@@ -1137,6 +1182,10 @@ struct Core {
         {
             RankBinding bind(device, 0);
             for (Peer& peer : peers) { peer.head_stage = {}; }
+            expert_blas.reset();
+            expert_workspace  = {};
+            expert_words      = {};
+            expert_products32 = {};
             dense_exchange.reset();
             down_links.clear();
             up_links.clear();
@@ -1766,6 +1815,10 @@ struct Core {
         return {peer.blas.get(), &peer.words, &peer.products32, peer.dense};
     }
 
+    LinearResources expert_resources() {
+        return {expert_blas.get(), &expert_words, &expert_products32, side.stream};
+    }
+
     void linear_with(const LinearResources& lr, const Matrix& w, const B* x, void* out, int rows,
                      int cols, int n, bool fp32 = false) {
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
@@ -1877,6 +1930,9 @@ struct Core {
         for (std::size_t r = 1; r < device.size(); ++r) {
             RankBinding peer_bind(device, r);
             CUDA_CHECK(cudaStreamWaitEvent(peers[r].dense, dense_fork.event, 0));
+            if (peers[r].stream && peers[r].stream != peers[r].dense) {
+                CUDA_CHECK(cudaStreamWaitEvent(peers[r].stream, dense_fork.event, 0));
+            }
         }
     }
 
@@ -2255,7 +2311,7 @@ struct Core {
     bool narrow(int n) const { return n * routes < kernels::grouped_pairs; }
 
     void route_with(const Layer& l, const B* in, B* down, int n, cudaStream_t on,
-                    const LinearResources& lr) {
+                    const LinearResources& lr, bool defer_peers = false) {
         auto* ids  = static_cast<int*>(indices.p);
         auto* gate = static_cast<float*>(router.p);
         linears_with(lr,
@@ -2273,7 +2329,7 @@ struct Core {
         }
         const int* held = ids;
         if (!ranges.empty()) {
-            send_experts(l, down, ids, n, on);
+            send_experts(l, down, ids, n, on, defer_peers);
             held = static_cast<int*>(local.p);
             ops::gguf::moe_local_experts(ids, n * routes, 0, int(ranges[0].second),
                                          static_cast<int*>(local.p), on);
@@ -2292,28 +2348,42 @@ struct Core {
     }
 
     // The product rows of a call's pairs whose experts `from` holds (`count` of them, which `ids`
-    // number): a narrow call's in two stages around the transfer of the missing experts.
-    void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
+    // number): a narrow call's in two stages around the transfer of the missing experts. Cached
+    // pairs can run before await(); missing pairs only after it.
+    void held_products_start(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
+                             int count, const B* x, B* intermediate, B* products, int n,
+                             cudaStream_t on) {
+        if (!narrow(n)) { return; }
+        kernels::narrow_experts<G>(l, from.tables(l.bank), count, c.cached_ids, x, intermediate,
+                                   products, n, routes, on);
+    }
+
+    void held_products_finish(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
                               int count, const int* ids, const B* x, B* intermediate, B* products,
-                              void* workspace, int n, cudaStream_t on) {
-        const auto table = from.tables(l.bank);
+                              void* workspace, int n, cudaStream_t on, bool await_delivery = true) {
         if (narrow(n)) {
-            kernels::narrow_experts<G>(l, table, count, c.cached_ids, x, intermediate, products, n,
-                                       routes, on);
-            from.await(on);
-            kernels::narrow_experts<G>(l, table, count, c.missing_ids, x, intermediate, products, n,
-                                       routes, on);
+            if (await_delivery) { from.await(on); }
+            kernels::narrow_experts<G>(l, from.tables(l.bank), count, c.missing_ids, x,
+                                       intermediate, products, n, routes, on);
         } else {
-            from.await(on);
-            kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,
-                                        n, routes, on, fast_experts);
+            if (await_delivery) { from.await(on); }
+            kernels::expert_products<G>(l, from.tables(l.bank), count, ids, x, intermediate,
+                                        products, workspace, n, routes, on, fast_experts);
         }
+    }
+
+    void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
+                       int count, const int* ids, const B* x, B* intermediate, B* products,
+                       void* workspace, int n, cudaStream_t on) {
+        held_products_start(l, from, c, count, x, intermediate, products, n, on);
+        held_products_finish(l, from, c, count, ids, x, intermediate, products, workspace, n, on);
     }
 
     // Rank 0's half of a call's exchange (routed_experts() collects it): the call's latent rows
     // and routes go to every other device, which computes the rows of its experts' pairs on its
     // own stream and replies with them.
-    void send_experts(const Layer& l, const B* down, const int* ids, int n, cudaStream_t on) {
+    void send_experts(const Layer& l, const B* down, const int* ids, int n, cudaStream_t on,
+                      bool defer = false) {
         const std::size_t pairs = std::size_t(n) * routes, rows = n * latent * sizeof(B);
         auto* in                = static_cast<std::byte*>(pack.p);
         CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, on));
@@ -2344,10 +2414,22 @@ struct Core {
             }
             // A narrow call's input reaches the CPU's share of its misses, whose rows join the
             // part before the reply (the other devices' pairs' rows there are not read).
-            const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
+            const ExpertDelivery::Input in_{input, CpuExperts::input_bytes(latent, n)};
             const auto c = peer.delivery->begin(
                 l.bank, mine, std::uint32_t(pairs), peer.stream,
-                peer.cpu && narrow(n) ? std::span(&in, 1) : std::span<const ExpertDelivery::Input>());
+                peer.cpu && narrow(n) ? std::span(&in_, 1) : std::span<const ExpertDelivery::Input>());
+            if (defer) {
+                // Dense TP: queue begin() and cached pairs beside dense work; await() and the
+                // missing pairs follow on peer.dense after joining the expert stream.
+                peer.expert_pending = true;
+                peer.expert_call    = c;
+                peer.expert_ids     = mine;
+                peer.expert_x       = reinterpret_cast<const B*>(input);
+                held_products_start(l, *peer.delivery, c, int(last - first), peer.expert_x,
+                                    peer.products(), static_cast<B*>(exchange->part(r)), n,
+                                    peer.stream);
+                continue;
+            }
             held_products(l, *peer.delivery, c, int(last - first), mine,
                           reinterpret_cast<const B*>(input), peer.products(),
                           static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
@@ -2359,6 +2441,34 @@ struct Core {
         }
     }
 
+    // Peer `r`'s deferred delivery completion on its dense stream (after the expert stream joined):
+    // await() the service, run the missing pairs, and reply.
+    void finish_peer_expert(const Layer& l, int n, std::size_t r) {
+        Peer& peer = peers[r];
+        if (!peer.expert_pending) { return; }
+        const auto [first, last] = ranges[r];
+        const std::size_t pairs  = std::size_t(n) * routes;
+        peer.delivery->await(peer.dense);
+        if (narrow(n)) {
+            kernels::narrow_experts<G>(l, peer.delivery->tables(l.bank), int(last - first),
+                                       peer.expert_call.missing_ids, peer.expert_x,
+                                       peer.products(), static_cast<B*>(exchange->part(r)), n,
+                                       routes, peer.dense);
+        } else {
+            kernels::expert_products<G>(l, peer.delivery->tables(l.bank), int(last - first),
+                                        peer.expert_ids, peer.expert_x, peer.products(),
+                                        static_cast<B*>(exchange->part(r)), peer.grouping(), n,
+                                        routes, peer.dense, fast_experts);
+        }
+        if (peer.expert_call.cpu) {
+            kernels::take_rows<G>(peer.expert_call.products, static_cast<B*>(exchange->part(r)),
+                                  peer.expert_call.cached_ids, peer.expert_call.missing_ids,
+                                  peer.expert_call.cpu, n, routes, peer.dense);
+        }
+        exchange->reply(r, pairs * latent * sizeof(B), slot, peer.dense);
+        peer.expert_pending = false;
+    }
+
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
         int dim = l.kind == '-' ? G::mlp : width;
         linear(l.up, x, tmp, dim, hidden, n);
@@ -2367,9 +2477,12 @@ struct Core {
     }
 
     // The routed experts after route(): `sum` takes their latent sum, before the layer's expand
-    // projection (which the dense path runs on every rank after broadcasting `sum`).
+    // projection (which the dense path runs on every rank after broadcasting `sum`). `cached_done`
+    // skips the narrow call's cached pairs (another stream ran them); `await_delivery=false` skips
+    // the delivery's await (the caller awaited already).
     void routed_latent_on(const Layer& l, const B* down, B* sum, B* tmp, int n,
-                          cudaStream_t on) {
+                          cudaStream_t on, bool cached_done = false,
+                          bool await_delivery = true) {
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
         B* products       = tmp + n * routes * width;
@@ -2385,9 +2498,13 @@ struct Core {
             } else {
                 // A narrow call's experts at hand run while the others arrive or the CPU computes
                 // them.
-                held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
-                              ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
-                              products, routing.p, n, on);
+                const int count = ranges.empty() ? experts : int(ranges[0].second);
+                const int* held = ranges.empty() ? ids : static_cast<const int*>(local.p);
+                if (!cached_done) {
+                    held_products_start(l, *delivery, call, count, down, tmp, products, n, on);
+                }
+                held_products_finish(l, *delivery, call, count, held, down, tmp, products,
+                                     routing.p, n, on, await_delivery);
             }
             if (call.cpu && delivery) {
                 kernels::take_rows<G>(call.products, products, call.cached_ids, call.missing_ids,
@@ -2433,8 +2550,13 @@ struct Core {
         CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
     }
 
-    // Their projections must not take cuBLAS, whose handle runs on one stream.
-    bool forks(int n) const { return side.stream && !replicated() && n <= kernels::projection_tokens; }
+    // Their projections must not take cuBLAS, whose handle runs on one stream. Rank 0's host/disk
+    // delivery serves its main stream, so fork_experts() stays off there; dense_run() overlaps
+    // through its own per-layer expert split.
+    bool forks(int n) const {
+        return side.stream && n <= kernels::projection_tokens &&
+               (!replicated() || !delivery);
+    }
 
     // Only the MTP block's keys, values and index keys survive a target pass.
     // The target token at p pairs with the previous hidden state in cell p-1.
@@ -2806,16 +2928,47 @@ struct Core {
             }
             B* expert_tmp  = nullptr;
             B* expert_down = nullptr;
+            bool expert_cached_forked = false;
             if (lw.bank >= 0) {
                 B* end = static_cast<B*>(scratch.p) + scratch.bytes / sizeof(B) / 16 * 16;
                 expert_tmp = end - std::size_t(n) * routes * (width + latent);
                 expert_down = expert_tmp - std::size_t(n) * latent;
-                // Rank 0's expert delivery serves calls on its own stream (ExpertDelivery checks
-                // the stream), so it runs on rank 0's dense stream before this layer's mixer.
-                RankBinding bind(device, 0);
-                route_with(lw, routed_of(0), expert_down, n, stream, dense_resources(0));
-                routed_latent_on(lw, expert_down,
-                                 static_cast<B*>(dense_ranks[0].latent.p), expert_tmp, n, stream);
+                if (delivery) {
+                    // Rank 0's delivery serves calls on main stream. begin() publishes this layer's
+                    // request before dense work, whose duration overlaps the service's copies; a
+                    // narrow call's cached pairs run on side.stream beside dense work. await(),
+                    // missing pairs and combine follow after both dense sums.
+                    RankBinding bind(device, 0);
+                    route_with(lw, routed_of(0), expert_down, n, stream, dense_resources(0), true);
+                    if (narrow(n)) {
+                        expert_cached_forked = true;
+                        CUDA_CHECK(cudaEventRecord(forked.event, stream));
+                        CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
+                        B* products = expert_tmp + std::size_t(n) * routes * width;
+                        held_products_start(lw, *delivery, call,
+                                            ranges.empty() ? experts : int(ranges[0].second),
+                                            expert_down, expert_tmp, products, n, side.stream);
+                        CUDA_CHECK(cudaEventRecord(joined.event, side.stream));
+                    }
+                } else {
+                    // Device experts: rank 0's whole expert branch runs on side.stream beside dense
+                    // work.
+                    RankBinding bind(device, 0);
+                    CUDA_CHECK(cudaEventRecord(forked.event, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
+                    route_with(lw, routed_of(0), expert_down, n, side.stream, expert_resources(),
+                               true);
+                    routed_latent_on(lw, expert_down,
+                                     static_cast<B*>(dense_ranks[0].latent.p), expert_tmp, n,
+                                     side.stream);
+                    CUDA_CHECK(cudaEventRecord(joined.event, side.stream));
+                }
+                // Peer expert prep (begin() and cached pairs, or the whole device-expert branch)
+                // ran on each peer's expert stream beside dense work; join it before any wait.
+                for (std::size_t r = 1; r < ranks; ++r) {
+                    RankBinding bind(device, r);
+                    CUDA_CHECK(cudaEventRecord(peer_expert_join[r]->event, peers[r].stream));
+                }
             }
             if (!dense_ffn) {
                 for (std::size_t r = 0; r < ranks; ++r) {
@@ -2854,6 +3007,26 @@ struct Core {
                 }
                 dense_sum(sum_outs, std::int64_t(n) * hidden);
                 if (lw.bank >= 0) {
+                    // Complete each peer's deferred expert call after its dense stream joined the
+                    // expert branch, so no device waits beside a graph branch.
+                    for (std::size_t r = 1; r < ranks; ++r) {
+                        RankBinding bind(device, r);
+                        CUDA_CHECK(cudaStreamWaitEvent(peers[r].dense,
+                                                       peer_expert_join[r]->event, 0));
+                        finish_peer_expert(lw, n, r);
+                    }
+                    RankBinding bind(device, 0);
+                    if (delivery) {
+                        if (expert_cached_forked) {
+                            CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
+                        }
+                        delivery->await(stream);
+                        routed_latent_on(lw, expert_down,
+                                         static_cast<B*>(dense_ranks[0].latent.p), expert_tmp, n,
+                                         stream, expert_cached_forked, false);
+                    } else {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
+                    }
                     for (std::size_t r = 1; r < ranks; ++r) {
                         rank0_to_peer(r, dense_ranks[0].latent.p, dense_ranks[r].latent.p,
                                       std::size_t(n) * latent * sizeof(B));
@@ -3804,7 +3977,7 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
         auto& s       = p.sequences.at(slot);
         const auto at = s.position;
         p.for_ranks([&](std::size_t r, cudaStream_t on) {
-            p.copy_on(on, s.ranks.at(r).branch.p, s.ranks.at(r).recurrence.p,
+            p.copy_on(on, p.branch_buffers.at(r).p, s.ranks.at(r).recurrence.p,
                       s.ranks.at(r).recurrence.bytes);
         });
         // A sealed cache's kept pages, and its edge store, which each branch finds as it was.
@@ -3817,7 +3990,7 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
         for (auto n : lengths) {
             p.step(slot, input.first(n), 1, row++);
             p.for_ranks([&](std::size_t r, cudaStream_t on) {
-                p.copy_on(on, s.ranks.at(r).recurrence.p, s.ranks.at(r).branch.p,
+                p.copy_on(on, s.ranks.at(r).recurrence.p, p.branch_buffers.at(r).p,
                           s.ranks.at(r).recurrence.bytes);
             });
             if (p.sealed_kv) { p.copy(p.branch_edges, s.edges, s.edges.bytes); }

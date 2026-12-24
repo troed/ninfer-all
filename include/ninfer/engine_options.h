@@ -695,8 +695,8 @@ struct EngineOptions {
     // With tensor parallelism over a Qwen3.5-core model, how the devices divide each
     // full-attention layer (TensorAttention).
     TensorAttention tensor_attention = TensorAttention::Heads;
-    // With tensor parallelism over a Qwen3.5-core model or Qwen3.8-Flash-Next, how the devices
-    // exchange their partial sums (TensorParallelTransport).
+    // With tensor parallelism over a Qwen3.5-core model, Qwen3.8-Flash-Next or Mistral 5 dense
+    // TP, how the devices exchange their partial sums (TensorParallelTransport).
     TensorParallelTransport tensor_parallel_transport = TensorParallelTransport::Auto;
     // With tensor parallelism over a Qwen3.5-core model or Qwen3.8-Flash-Next, how a prompt
     // chunk's partial sums cross between the devices (TensorParallelPartials): BF16 moves half

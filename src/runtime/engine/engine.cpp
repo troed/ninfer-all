@@ -202,8 +202,8 @@ EngineOptions with_expert_options(EngineOptions options) {
 }
 
 // Position-split and invariant attention are Qwen3.5 Program schedules over its paged cache. The
-// partial-sum exchange is the Qwen3.5 Program's and Flash-Next's; the other families divide only
-// their routed experts and sum them their own way.
+// partial-sum exchange is the Qwen3.5 Program's, Flash-Next's and Mistral 5 dense TP's; the other
+// families divide only their routed experts and sum them their own way.
 EngineOptions with_family_attention(EngineOptions options) {
     // --ada-fp8 admits the stored FP8 A8 permissions on sm_89/Blackwell. Qwen3.5 has them for its
     // projections; Qwen4Exp (Flash-Next, dense Qwen4 and Qwen4-35B-A3B) has them for its FP8 MoE
@@ -317,19 +317,21 @@ EngineOptions with_family_attention(EngineOptions options) {
     if (options.tensor_parallel_transport != TensorParallelTransport::Auto &&
         own_family_artifact(options.artifact_path) &&
         !runtime::is_qwen4_exp_artifact(options.artifact_path) &&
-        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        !runtime::is_muse_glimmer_artifact(options.artifact_path) &&
+        !runtime::is_mistral5_artifact(options.artifact_path)) {
         throw std::invalid_argument(
             "--tensor-parallel-transport applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
-            "Qwen4ExpForCausalLM, Qwen4ForCausalLM and Muse Glimmer artifacts");
+            "Qwen4ExpForCausalLM, Qwen4ForCausalLM, Muse Glimmer and Mistral 5 artifacts");
     }
     if (options.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32 &&
         own_family_artifact(options.artifact_path) &&
         !runtime::is_qwen4_exp_artifact(options.artifact_path) &&
-        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        !runtime::is_muse_glimmer_artifact(options.artifact_path) &&
+        !runtime::is_mistral5_artifact(options.artifact_path)) {
         throw std::invalid_argument(
             "--tensor-parallel-prompt-partials applies to Qwen3_5ForCausalLM, "
-            "Qwen3_5MoeForCausalLM, Qwen4ExpForCausalLM, Qwen4ForCausalLM and Muse Glimmer "
-            "artifacts");
+            "Qwen3_5MoeForCausalLM, Qwen4ExpForCausalLM, Qwen4ForCausalLM, Muse Glimmer and "
+            "Mistral 5 artifacts");
     }
     return options;
 }
