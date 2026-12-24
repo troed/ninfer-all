@@ -23,7 +23,18 @@ This repository is troed's fork of [iamwavecut/ninfer-all](https://github.com/ia
 - **Mistral 5 dense tensor parallelism.** With `--devices` and `--tensor-parallel` on Mistral 5 Nano or Flash, the dense GDN heads, attention query heads, shared/MLP rows and head rows of calls up to 64 tokens run on every GPU. Longer prompts, MTP and vision run on the first GPU. Each GPU keeps its own dense slices, compact recurrent state and attention-KV replica. Multi-GPU dense parallelism requires one GPU model and compute capability; it refuses `--fast-prefill`, `--tensor-parallel-prompt-partials` other than `fp32`, sealed KV caches, `--kv-page-budget`, mixed GPUs and infeasible `--tensor-split`.
 - **Mistral 5 disabled-thinking template.** When thinking is disabled, the chat template closes an empty thinking block instead of producing malformed output.
 
-Measured on three RTX A2000 12 GB cards with host experts and MTP on, dense tensor parallelism lifted short-prompt decode by 38.8% and three-request aggregate throughput by 43.4% over the same build without dense parallelism (about 58% decode and 22–30% aggregate over the earlier MTP-off production baseline). Prefill is about 10% slower than that MTP-off baseline; that trade was accepted for decode and concurrency. The extra dense weights and per-GPU KV replicas also shrink the server's shared context pool from 786,432 to 601,600 positions, still enough for two full 262,144-token contexts. Long prompts keep the first GPU's whole dense path. Canonical parity outputs are byte-identical to single-GPU inference; a short fixed-parity greedy prompt can diverge after 64 reasoning tokens.
+Measured on three RTX A2000 12 GB cards with host experts. The raw-upstream and dense-without-MTP columns are matched production runs (`1c8961410` and `01804425f`, greedy `temperature=0`, fresh prompts, median of three); the dense-with-MTP column is a fresh run of the same three-card preset with `spec=mtp`, `draft-tokens=2` on `01804425f`:
+
+| Measurement (fresh prompt medians) | Raw upstream (MTP off) | Dense work (MTP off) | Dense work (MTP on) |
+|---|---:|---:|---:|
+| Short-prompt decode (tok/s) | 36.92 | 56.89 | 58.32 |
+| Prompt prefill, ~2,866 tokens (tok/s) | 1,396.23 | 1,257.51 | 1,248.40 |
+| Three-request aggregate (tok/s) | 57.40 | 73.56 | 70.01 |
+| Three-request per-request (tok/s) | 24.96 | 36.04 | 34.04 |
+| Three-request wall time (s) | 6.69 | 5.22 | 5.49 |
+| Shared context positions | 786,432 | 786,432 | 601,600 |
+
+Dense tensor parallelism without MTP lifts short-prompt decode by 54.1% and three-request aggregate throughput by 28.2% over raw upstream, with 9.9% slower prefill (10.6% with MTP) and three-request wall time down from 6.69 to 5.22 s. Adding MTP raises single-request decode further (56.89→58.32 tok/s) but lowers three-request aggregate throughput (73.56→70.01 tok/s) and raises wall time (5.22→5.49 s); against raw upstream with MTP on, dense MTP raises single-request decode by 38.8% (42.02→58.32 tok/s) and aggregate throughput by 43.4% (48.83→70.01 tok/s). The extra dense weights and per-GPU KV replicas shrink the shared context pool from 786,432 to 601,600 positions with MTP on, still enough for two full 262,144-token contexts. Long prompts keep the first GPU's whole dense path. Canonical parity outputs are byte-identical to single-GPU inference; a short fixed-parity greedy prompt can diverge after 64 reasoning tokens.
 
 <details>
 <summary><b>Qwen4 and Qwen3.8 on RTX 4090 and 5090</b> — peak and median decode speed with drafting on</summary>
