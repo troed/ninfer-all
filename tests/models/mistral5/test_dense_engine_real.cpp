@@ -16,6 +16,8 @@
 #include "ninfer/engine.h"
 
 #include "cuda_availability.h"
+#include "core/device_buffer.h"
+#include "dense_test_support.h"
 
 #include <nlohmann/json.hpp>
 
@@ -29,6 +31,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -40,43 +43,7 @@ using namespace ninfer;
 
 namespace {
 
-int failures = 0;
-
-void expect(bool ok, const std::string& what) {
-    if (!ok) {
-        std::cerr << "FAIL " << what << '\n';
-        ++failures;
-    }
-}
-
-std::vector<int> dense_devices() {
-    const char* text = std::getenv("NINFER_MISTRAL5_DENSE_DEVICES");
-    if (text == nullptr) { return {0, 1}; }
-    std::vector<int> out;
-    std::string_view remaining(text);
-    while (!remaining.empty()) {
-        const auto comma = remaining.find(',');
-        const auto part  = remaining.substr(0, comma);
-        if (part.empty()) {
-            throw std::invalid_argument("NINFER_MISTRAL5_DENSE_DEVICES has an empty id");
-        }
-        out.push_back(std::stoi(std::string(part)));
-        if (comma == std::string_view::npos) { break; }
-        remaining.remove_prefix(comma + 1);
-    }
-    if (out.size() < 2) {
-        throw std::invalid_argument("NINFER_MISTRAL5_DENSE_DEVICES needs two or more device ids");
-    }
-    return out;
-}
-
-ExpertResidency experts_place() {
-    const char* place = std::getenv("NINFER_MISTRAL5_EXPERTS");
-    if (place == nullptr || std::string_view(place) == "disk") { return ExpertResidency::Disk; }
-    if (std::string_view(place) == "host") { return ExpertResidency::Host; }
-    if (std::string_view(place) == "device") { return ExpertResidency::Device; }
-    throw std::invalid_argument("NINFER_MISTRAL5_EXPERTS is device, host or disk");
-}
+using namespace ninfer::dense_test;
 
 std::vector<double> tensor_split_from_env() {
     const char* text = std::getenv("NINFER_MISTRAL5_TENSOR_SPLIT");
@@ -490,8 +457,14 @@ int main() {
         single.device            = ids.front();
         single.max_concurrency   = 1;
         single.enable_vision     = false;
+        std::unique_ptr<Engine> single_engine;
         try {
-            Engine engine(single);
+            single_engine = std::make_unique<Engine>(single);
+        } catch (const DeviceMemoryExhausted& error) {
+            std::cout << "SINGLE_DEVICE unavailable: " << error.what() << '\n';
+        }
+        if (single_engine) {
+            Engine& engine = *single_engine;
             const auto question = ask_question(
                 engine, "Explain how a refrigerator keeps food cold.", std::nullopt, 32);
             expect(!question.generated_token_ids.empty(),
@@ -579,8 +552,6 @@ int main() {
                 {"raw_same", raw.generated_token_ids == dense_raw_tokens},
                 {"raw_tokens", tokens_text(raw.generated_token_ids)}}.dump()
                       << std::endl;
-        } catch (const std::exception& error) {
-            std::cout << "SINGLE_DEVICE unavailable: " << error.what() << '\n';
         }
 
         EngineOptions flags = single;
