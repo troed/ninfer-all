@@ -247,6 +247,168 @@ int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged) {
     return failures;
 }
 
+// The eager asynchronous half of an expert exchange: rank 0 begins a receive round on its compute
+// stream before sending, collects on the exchange's receive stream, and joins it back on the
+// compute stream, all queued without a host synchronization between calls. Capture keeps using the
+// synchronous `collect`, and eager asynchronous use works again after a capture.
+int check_expert_exchange_async(const ninfer::DeviceContext& ctx, bool force_staged) {
+    int failures = 0;
+    constexpr std::size_t large   = ninfer::kLinkMinimumPipelinedBytes + 13;
+    constexpr std::size_t sizes[] = {large, 4096, large, 4096};
+    const auto root               = ctx.rank(0).stream;
+
+    {
+        ninfer::ExpertParallelExchange misuse(ctx, 4096, 4096, force_staged);
+        failures += expect_throws([&] { misuse.wait_collect(root); },
+                                  "wait_collect before begin_receive is rejected");
+        failures += expect_throws([&] { (void)misuse.start_collect(std::size_t{4096}, 0); },
+                                  "start_collect before begin_receive is rejected");
+        failures += expect(misuse.begin_receive(root),
+                           "begin_receive starts an eager asynchronous exchange");
+        failures += expect_throws([&] { (void)misuse.begin_receive(root); },
+                                  "a second begin_receive while begun is rejected");
+    }
+
+    ninfer::ExpertParallelExchange exchange(ctx, large, large, force_staged);
+    const std::uint32_t seed = 1200;
+    std::vector<std::unique_ptr<DeviceBytes>> inputs, outputs;
+    for (const std::size_t bytes : sizes) {
+        inputs.push_back(std::make_unique<DeviceBytes>(bytes));
+        outputs.push_back(std::make_unique<DeviceBytes>((ctx.size() - 1) * bytes));
+    }
+    for (std::size_t call = 0; call < inputs.size(); ++call) {
+        inputs[call]->upload(pattern(sizes[call], seed + std::uint32_t(call)));
+        outputs[call]->clear();
+    }
+    ctx.synchronize();
+
+    const auto expect_exchange_output = [&](const DeviceBytes& output, std::size_t bytes,
+                                            std::uint32_t sent_seed, const char* label) {
+        const auto sent = pattern(bytes, sent_seed);
+        std::vector<std::uint8_t> want;
+        for (std::size_t peer = 1; peer < ctx.size(); ++peer) {
+            want.insert(want.end(), sent.begin(), sent.end());
+        }
+        failures += expect_payload(output.download(), want, label);
+    };
+
+    const auto queue_async_call = [&](const DeviceBytes& input, DeviceBytes& output,
+                                      std::size_t bytes, bool span_collect, bool check_misuse) {
+        failures += expect(exchange.begin_receive(root),
+                           "an eager asynchronous receive begins");
+        if (check_misuse) {
+            failures += expect_throws(
+                [&] { exchange.wait_collect(root); },
+                "wait_collect after begin_receive but before start_collect is rejected");
+            const std::vector<std::size_t> wrong_length(ctx.size(), bytes);
+            failures += expect_throws(
+                [&] {
+                    (void)exchange.start_collect(std::span<const std::size_t>(wrong_length), 0);
+                },
+                "start_collect with a wrong per-peer span length is rejected");
+            failures += expect_throws([&] { (void)exchange.start_collect(bytes + 1, 0); },
+                                      "start_collect with an oversized part is rejected");
+            failures += expect_throws([&] { (void)exchange.start_collect(bytes, 2); },
+                                      "start_collect with an invalid slot is rejected");
+        }
+        const std::size_t slot = exchange.send(input.get(), bytes, root);
+        for (std::size_t rank = 1; rank < ctx.size(); ++rank) {
+            ninfer::RankBinding bind(ctx, rank);
+            const auto stream    = ctx.rank(rank).stream;
+            const auto* received = exchange.receive(rank, bytes, slot, stream);
+            CUDA_CHECK(cudaMemcpyAsync(exchange.part(rank), received, bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+            exchange.reply(rank, bytes, slot, stream);
+        }
+        std::vector<void*> replies;
+        if (span_collect) {
+            const std::vector<std::size_t> each(ctx.size() - 1, bytes);
+            replies = exchange.start_collect(std::span<const std::size_t>(each), slot);
+        } else {
+            replies = exchange.start_collect(bytes, slot);
+        }
+        exchange.wait_collect(root);
+        for (std::size_t peer = 0; peer < replies.size(); ++peer) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<std::byte*>(output.get()) + peer * bytes, replies[peer], bytes,
+                cudaMemcpyDeviceToDevice, root));
+        }
+    };
+
+    for (std::size_t call = 0; call < inputs.size(); ++call) {
+        queue_async_call(*inputs[call], *outputs[call], sizes[call], call == 1, call == 0);
+    }
+    ctx.synchronize();
+    for (std::size_t call = 0; call < inputs.size(); ++call) {
+        expect_exchange_output(*outputs[call], sizes[call], seed + std::uint32_t(call),
+                               "an eager asynchronous expert exchange delivers every peer's bytes");
+    }
+
+    {
+        const std::size_t bytes          = large;
+        const std::uint32_t capture_seed = 1300;
+        DeviceBytes input(bytes), output((ctx.size() - 1) * bytes);
+        input.upload(pattern(bytes, capture_seed));
+        output.clear();
+        ctx.synchronize();
+
+        cudaGraph_t graph = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(root, cudaStreamCaptureModeThreadLocal));
+        failures += expect(!exchange.begin_receive(root),
+                           "an expert exchange receive is not begun inside a capture");
+        const std::size_t slot = exchange.send(input.get(), bytes, root);
+        for (std::size_t rank = 1; rank < ctx.size(); ++rank) {
+            ninfer::RankBinding bind(ctx, rank);
+            const auto stream    = ctx.rank(rank).stream;
+            const auto* received = exchange.receive(rank, bytes, slot, stream);
+            CUDA_CHECK(cudaMemcpyAsync(exchange.part(rank), received, bytes,
+                                       cudaMemcpyDeviceToDevice, stream));
+            exchange.reply(rank, bytes, slot, stream);
+        }
+        const auto replies = exchange.collect(bytes, slot, root);
+        for (std::size_t peer = 0; peer < replies.size(); ++peer) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                static_cast<std::byte*>(output.get()) + peer * bytes, replies[peer], bytes,
+                cudaMemcpyDeviceToDevice, root));
+        }
+        const cudaError_t end = cudaStreamEndCapture(root, &graph);
+        failures += expect(end == cudaSuccess && graph != nullptr,
+                           "a captured expert exchange still succeeds");
+        if (end == cudaSuccess && graph != nullptr) {
+            cudaGraphExec_t executable = nullptr;
+            CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+            for (const std::uint32_t replay_seed : {1301U, 1302U}) {
+                input.upload(pattern(bytes, replay_seed));
+                output.clear();
+                CUDA_CHECK(cudaGraphLaunch(executable, root));
+                ctx.synchronize();
+                expect_exchange_output(
+                    output, bytes, replay_seed,
+                    "a replayed capture of an expert exchange delivers its bytes");
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(executable));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+
+    {
+        constexpr std::size_t bytes   = 4096;
+        const std::uint32_t post_seed = 1400;
+        DeviceBytes input(bytes), output((ctx.size() - 1) * bytes);
+        input.upload(pattern(bytes, post_seed));
+        output.clear();
+        ctx.synchronize();
+        queue_async_call(input, output, bytes, false, false);
+        ctx.synchronize();
+        expect_exchange_output(
+            output, bytes, post_seed,
+            "an eager asynchronous exchange after a capture delivers its bytes");
+    }
+    return failures;
+}
+
 int run() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -295,11 +457,14 @@ int run() {
     // download.
     failures += check_expert_exchange(ctx, false);
     failures += check_expert_exchange(ctx, true);
+    failures += check_expert_exchange_async(ctx, false);
+    failures += check_expert_exchange_async(ctx, true);
     if (count > 2) {
         const int spread[4] = {0, 1, 2, 0};
         for (const std::size_t ranks : {3U, 4U}) {
             ninfer::DeviceContext cards(std::span<const int>(spread, ranks));
             failures += check_expert_exchange(cards, false);
+            failures += check_expert_exchange_async(cards, false);
         }
         CUDA_CHECK(cudaSetDevice(ctx.rank(0).device)); // the last context left another card current
     }

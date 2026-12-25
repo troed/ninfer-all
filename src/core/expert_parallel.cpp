@@ -83,6 +83,15 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         RankBinding bind(context, 0);
         peer.received = DeviceBuffer(part_bytes);
     }
+    try {
+        DeviceBinding root(root_device_);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&receive_stream_, cudaStreamNonBlocking));
+        create_fence(prior_);
+        create_fence(ready_);
+    } catch (...) {
+        release_receive();
+        throw;
+    }
     if (!shared_) { return; }
     try {
         DeviceBinding root(root_device_);
@@ -103,12 +112,25 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         }
     } catch (...) {
         release_download();
+        release_receive();
         throw;
     }
 }
 
 ExpertParallelExchange::~ExpertParallelExchange() {
     if (shared_) { release_download(); }
+    release_receive();
+}
+
+void ExpertParallelExchange::release_receive() noexcept {
+    if (receive_stream_ == nullptr && prior_ == nullptr && ready_ == nullptr) { return; }
+    DeviceBinding bind(root_device_);
+    if (receive_stream_ != nullptr) {
+        (void)cudaStreamDestroy(receive_stream_);
+        receive_stream_ = nullptr;
+    }
+    destroy_ev(prior_);
+    destroy_ev(ready_);
 }
 
 void ExpertParallelExchange::release_download() noexcept {
@@ -228,6 +250,58 @@ std::vector<void*> ExpertParallelExchange::collect(std::span<const std::size_t> 
         out.push_back(peers_[r].received.p);
     }
     return out;
+}
+
+bool ExpertParallelExchange::begin_receive(cudaStream_t compute_stream) {
+    if (stream_capture_id(compute_stream) != 0) { return false; }
+    if (receive_state_ != ReceiveState::Idle) {
+        throw std::logic_error("expert-parallel receive already begun");
+    }
+    CUDA_CHECK(cudaEventRecord(prior_, compute_stream));
+    receive_state_ = ReceiveState::Begun;
+    return true;
+}
+
+std::vector<void*> ExpertParallelExchange::start_collect(std::size_t bytes,
+                                                          std::size_t slot) {
+    const std::vector<std::size_t> each(peers_.size() - 1, bytes);
+    return start_collect(each, slot);
+}
+
+std::vector<void*> ExpertParallelExchange::start_collect(
+    std::span<const std::size_t> bytes, std::size_t slot) {
+    if (receive_state_ != ReceiveState::Begun) {
+        throw std::logic_error("expert-parallel start_collect without begin_receive");
+    }
+    if (bytes.size() + 1 != peers_.size()) {
+        throw std::invalid_argument("expert-parallel collect needs a size per peer");
+    }
+    if (slot >= peers_[1].up->slots()) {
+        throw std::invalid_argument("expert-parallel collect slot is out of range");
+    }
+    for (std::size_t r = 1; r < peers_.size(); ++r) {
+        if (bytes[r - 1] > part_bytes_) {
+            throw std::invalid_argument("expert-parallel part exceeds its slot");
+        }
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(receive_stream_, prior_, 0));
+    std::vector<void*> out;
+    out.reserve(peers_.size() - 1);
+    for (std::size_t r = 1; r < peers_.size(); ++r) {
+        peers_[r].up->recv(peers_[r].received.p, bytes[r - 1], slot, receive_stream_);
+        out.push_back(peers_[r].received.p);
+    }
+    CUDA_CHECK(cudaEventRecord(ready_, receive_stream_));
+    receive_state_ = ReceiveState::Started;
+    return out;
+}
+
+void ExpertParallelExchange::wait_collect(cudaStream_t compute_stream) {
+    if (receive_state_ != ReceiveState::Started) {
+        throw std::logic_error("expert-parallel wait_collect without start_collect");
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(compute_stream, ready_, 0));
+    receive_state_ = ReceiveState::Idle;
 }
 
 std::size_t ExpertParallelExchange::device_bytes(std::size_t rank) const {

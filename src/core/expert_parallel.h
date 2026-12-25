@@ -75,6 +75,29 @@ public:
     [[nodiscard]] std::vector<void*> collect(std::span<const std::size_t> bytes, std::size_t slot,
                                              cudaStream_t stream);
 
+    // Rank 0: eager asynchronous receive, for one round at a time (Idle -> Begun -> Started ->
+    // Idle). All three calls are rank-0-only and use the compute stream that carries rank 0's
+    // surrounding work. The `received` buffers are single-buffered: `begin_receive` records
+    // `prior_` on the compute stream after the previous round's `received` consumers are queued,
+    // and `start_collect` makes the receive stream wait on it before writing them again.
+    //
+    // `begin_receive` starts a round on `compute_stream` and returns false inside a stream capture,
+    // leaving the exchange idle so callers use the synchronous `collect`; it throws when a round is
+    // already begun. `start_collect` requires an active begin and must be called on the host only
+    // after every peer's `reply` for the same slot has been queued (a wait on a never-recorded
+    // StageLink filled event is satisfied immediately). It validates every per-peer size and the
+    // slot before enqueueing any CUDA work, queues every peer's reply on the internal receive
+    // stream, and returns their received pointers like `collect`. A rejected `start_collect` leaves
+    // the round Begun with no receive queued, so the caller can retry with valid arguments or
+    // destroy cleanly. `wait_collect` adds a wait on the ready event to the same compute stream
+    // whose subsequent consumers read those parts; it does not synchronize the host. The synchronous
+    // `collect` remains the capture path. `bytes` is one size per peer.
+    [[nodiscard]] bool begin_receive(cudaStream_t compute_stream);
+    [[nodiscard]] std::vector<void*> start_collect(std::size_t bytes, std::size_t slot);
+    [[nodiscard]] std::vector<void*> start_collect(std::span<const std::size_t> bytes,
+                                                   std::size_t slot);
+    void wait_collect(cudaStream_t compute_stream);
+
     // Device bytes the exchange holds on `rank`.
     [[nodiscard]] std::size_t device_bytes(std::size_t rank) const;
 
@@ -95,6 +118,7 @@ private:
     };
 
     void release_download() noexcept;
+    void release_receive() noexcept;
 
     int root_device_         = 0;
     std::size_t input_bytes_ = 0, part_bytes_ = 0;
@@ -102,6 +126,9 @@ private:
     std::array<DownSlot, 2> down_slots_{};
     std::vector<Peer> peers_; // by rank; rank 0's is empty
     std::size_t next_slot_ = 0;
+    cudaStream_t receive_stream_ = nullptr;
+    cudaEvent_t prior_ = nullptr, ready_ = nullptr;
+    enum class ReceiveState { Idle, Begun, Started } receive_state_ = ReceiveState::Idle;
 };
 
 } // namespace ninfer
