@@ -1778,6 +1778,7 @@ struct Executor::Impl {
         const std::size_t pairs  = std::size_t(t) * config.top_k_experts;
         const std::size_t part   = std::size_t(t) * hidden * 8;
         const ExpertInput layout = expert_input(t, act != nullptr);
+        const bool async_receive = expert_exchange->begin_receive(stream);
         auto* pack               = static_cast<std::byte*>(expert_pack.p);
         CUDA_CHECK(cudaMemcpyAsync(pack, act != nullptr ? act : x, layout.activation,
                                    cudaMemcpyDeviceToDevice, stream));
@@ -1798,13 +1799,20 @@ struct Executor::Impl {
                         *peer.workspace, peer.stream);
             expert_exchange->reply(r, part, slot, peer.stream);
         }
+        std::vector<void*> received;
+        if (async_receive) { received = expert_exchange->start_collect(part, slot); }
         auto* fixed = static_cast<unsigned long long*>(workspace->alloc_bytes(part).data);
         expert_part(p, 0, static_cast<const void* const*>(p.tables.p), act, x,
                     ids, weights, t, fixed, grouped.p, *workspace, stream);
         shared();
+        if (async_receive) {
+            expert_exchange->wait_collect(stream);
+        } else {
+            received = expert_exchange->collect(part, slot, stream);
+        }
         std::vector<const unsigned long long*> parts;
-        for (void* received : expert_exchange->collect(part, slot, stream)) {
-            parts.push_back(static_cast<const unsigned long long*>(received));
+        for (void* r : received) {
+            parts.push_back(static_cast<const unsigned long long*>(r));
         }
         gguf::add_fixed_parts(fixed, parts.data(), int(parts.size()), std::int64_t(t) * hidden,
                               stream);
