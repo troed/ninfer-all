@@ -3997,6 +3997,7 @@ struct Executor::Impl {
             {ids, layout.ids, pairs * 4},
             {weights, layout.weights, pairs * 4},
         }};
+        const bool async_receive = !mapped && expert_exchange->begin_receive(stream);
         std::size_t slot = 0;
         if (mapped) {
             fast_exchange->send_down(pieces, fast_peer_mask, stream);
@@ -4022,6 +4023,8 @@ struct Executor::Impl {
                 expert_exchange->reply(r, part, slot, peer.stream);
             }
         }
+        std::vector<void*> received;
+        if (async_receive) { received = expert_exchange->start_collect(part, slot); }
         unsigned long long* fixed = nullptr;
         if (delivery) {
             fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
@@ -4046,6 +4049,9 @@ struct Executor::Impl {
                 append(dst.parts[r]);
             }
             fast_exchange->collect_fixed(dst, std::size_t(t) * hidden, fast_peer_mask, stream);
+        } else if (async_receive) {
+            expert_exchange->wait_collect(stream);
+            for (void* r : received) { append(static_cast<unsigned long long*>(r)); }
         } else {
             for (void* received : expert_exchange->collect(part, slot, stream)) {
                 append(static_cast<unsigned long long*>(received));

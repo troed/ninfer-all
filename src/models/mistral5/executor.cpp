@@ -2501,10 +2501,14 @@ struct Core {
     // The routed experts after route(): `sum` takes their latent sum, before the layer's expand
     // projection (which the dense path runs on every rank after broadcasting `sum`). `cached_done`
     // skips the narrow call's cached pairs (another stream ran them); `await_delivery=false` skips
-    // the delivery's await (the caller awaited already).
+    // the delivery's await (the caller awaited already). `prestarted`, when non-null, is the
+    // per-peer received pointers from exchange->start_collect for the round opened by
+    // begin_receive; this call pairs it with wait_collect(on) before gathering. Null runs the
+    // synchronous collect.
     void routed_latent_on(const Layer& l, const B* down, B* sum, B* tmp, int n,
                           cudaStream_t on, bool cached_done = false,
-                          bool await_delivery = true) {
+                          bool await_delivery = true,
+                          const std::vector<void*>* prestarted = nullptr) {
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
         B* products       = tmp + n * routes * width;
@@ -2533,10 +2537,18 @@ struct Core {
                                       call.cpu, n, routes, on);
             }
             if (!ranges.empty()) {
-                const auto parts =
-                    exchange->collect(std::size_t(n) * routes * latent * sizeof(B), slot, on);
+                std::vector<void*> collected;
+                const std::vector<void*>* parts = nullptr;
+                if (prestarted != nullptr) {
+                    exchange->wait_collect(on);
+                    parts = prestarted;
+                } else {
+                    collected = exchange->collect(
+                        std::size_t(n) * routes * latent * sizeof(B), slot, on);
+                    parts = &collected;
+                }
                 for (std::size_t r = 1; r < peers.size(); ++r) {
-                    kernels::gather_rows<G>(static_cast<const B*>(parts[r - 1]), products, ids,
+                    kernels::gather_rows<G>(static_cast<const B*>((*parts)[r - 1]), products, ids,
                                             int(ranges[r].first), int(ranges[r].second), n, routes,
                                             on);
                 }
@@ -2545,9 +2557,11 @@ struct Core {
         }
     }
 
-    // The routed experts include the expand projection on rank 0's own stream.
-    void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n) {
-        routed_latent_on(l, down, sum, tmp, n, stream);
+    // The routed experts include the expand projection on rank 0's own stream. `prestarted` passes
+    // routed_latent_on's asynchronous start_collect result (waited on `stream` before gathering).
+    void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n,
+                        const std::vector<void*>* prestarted = nullptr) {
+        routed_latent_on(l, down, sum, tmp, n, stream, false, true, prestarted);
         linear(l.expand, sum, routed, hidden, latent, n);
     }
 
@@ -3281,10 +3295,18 @@ struct Core {
             }
             const kernels::Read mixer_input{l.mixer.read, l.mixer.norm, x},
                 ffn_input{l.ffn.read, l.ffn.norm, x};
+            // Eager async expert round: begin_receive fences `stream` before the overlap work,
+            // start_collect follows every peer reply for the slot below, and routed_experts pairs
+            // wait_collect on `stream` before gathering. Forked experts keep synchronous collect.
+            bool async_receive = false;
+            std::vector<void*> prestarted;
             if (l.bank >= 0) {
                 // The experts' and the next block's readers see the same residual; neither the
                 // routing nor the forked experts touch x. Overlap the expert transfer with the
                 // mixer and the shared MLP.
+                if (!forked && !ranges.empty() && exchange) {
+                    async_receive = exchange->begin_receive(stream);
+                }
                 connect(residual, {{l.shortcut, l.pre_norm, routed}, l.kind != '-' ? mixer_input : ffn_input},
                         n);
                 if (forked) {
@@ -3311,7 +3333,13 @@ struct Core {
                             finish_peer_expert(l, n, r, peers[r].stream);
                         }
                         RankBinding bind(device, 0);
-                        routed_experts(l, down, x, routed, tmp, n);
+                        if (async_receive) {
+                            // Only after the complete peer loop above queued every reply for `slot`.
+                            prestarted = exchange->start_collect(
+                                std::size_t(n) * routes * latent * sizeof(B), slot);
+                        }
+                        routed_experts(l, down, x, routed, tmp, n,
+                                       async_receive ? &prestarted : nullptr);
                     }
                 }
                 pending = {&l.ffn, y, l.bank >= 0 ? routed : nullptr, edited(l, 1)};

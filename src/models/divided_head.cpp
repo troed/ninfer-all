@@ -75,7 +75,8 @@ void DividedHead::project(const void* input, std::size_t input_bytes, int column
     const auto part_bytes     = [&](std::size_t r) {
         return std::size_t(columns) * std::size_t(rows_[r + 1] - rows_[r]) * 2;
     };
-    const std::size_t slot = exchange_->send(input, input_bytes, streams[0]);
+    const bool async_receive = exchange_->begin_receive(streams[0]);
+    const std::size_t slot   = exchange_->send(input, input_bytes, streams[0]);
     for (std::size_t r = 1; r < ranks_.size(); ++r) {
         DeviceBinding bind(devices_[r]);
         Rank& rank       = ranks_[r];
@@ -84,6 +85,10 @@ void DividedHead::project(const void* input, std::size_t input_bytes, int column
                 static_cast<__nv_bfloat16*>(exchange_->part(r)), streams[r]);
         exchange_->reply(r, part_bytes(r), slot, streams[r]);
     }
+    std::vector<std::size_t> sizes;
+    for (std::size_t r = 1; r < ranks_.size(); ++r) { sizes.push_back(part_bytes(r)); }
+    std::vector<void*> parts;
+    if (async_receive) { parts = exchange_->start_collect(sizes, slot); }
     // Rank 0 projects its rows meanwhile, then places every rank's rows into each column.
     Rank& own = ranks_[0];
     project(0, input, own.piece, columns, static_cast<float*>(own.plane.p),
@@ -95,9 +100,11 @@ void DividedHead::project(const void* input, std::size_t input_bytes, int column
                                      streams[0]));
     };
     place(0, own.own.p);
-    std::vector<std::size_t> sizes;
-    for (std::size_t r = 1; r < ranks_.size(); ++r) { sizes.push_back(part_bytes(r)); }
-    const auto parts = exchange_->collect(sizes, slot, streams[0]);
+    if (async_receive) {
+        exchange_->wait_collect(streams[0]);
+    } else {
+        parts = exchange_->collect(sizes, slot, streams[0]);
+    }
     for (std::size_t r = 1; r < ranks_.size(); ++r) { place(r, parts[r - 1]); }
 }
 
