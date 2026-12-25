@@ -1747,10 +1747,9 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
     // reduction order is the one its full call uses.
     constexpr int schedule_groups = G::query_heads / 16;
     const int sms                 = int(ops::detail::current_device_multiprocessors(80));
-    int pieces                    = 1;
-    while (pieces < attention_pieces && 2 * pieces * n * schedule_groups <= sms) {
-        pieces *= 2;
-    }
+    const int blocks = schedule_groups * (n <= piece_tokens ? 1 : n); // those of a decode step
+    int pieces       = 1;
+    while (pieces < attention_pieces && 2 * pieces * blocks <= sms) { pieces *= 2; }
     if (hmma) {
         attention_hmma_kernel<G>
             <<<dim3(n, pieces, groups), 128, 0, stream>>>(a, cache, position, parts);
