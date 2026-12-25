@@ -19,6 +19,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -715,6 +716,35 @@ void routing(int routes) {
             expect(ids[t * routes + j] == order[j], "router index");
             close(w[t * routes + j], 3.16 * p(order[j]) / sum, 2e-6, "router weight");
         }
+    }
+}
+
+// A hidden state that overflowed gives NaN scores. Its row still names distinct experts of the bank:
+// the finite scores in their order, then the lowest ids. The other rows route as without it.
+template <class G>
+void routing_nan(int routes) {
+    constexpr int rows = 4;
+    Array<float> logits(rows * experts), bias(experts), w(rows * routes);
+    Array<int> ids(rows * routes);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (int i = 0; i < experts; ++i) {
+        const bool finite = i == 7 || i == 100 || i == 500;
+        logits[i] = logits[3 * experts + i] = float(i % 23 - 11) / 8;
+        logits[experts + i]                 = nan;
+        logits[2 * experts + i]             = finite ? float(i) / 500 : nan;
+    }
+    logits.upload();
+    bias.upload();
+    k::route<G>(logits.p(), bias.p(), ids.p(), w.p(), rows, routes, nullptr);
+    ids.load();
+    std::vector<int> partly{500, 100, 7};
+    for (int i = 0; int(partly.size()) < routes; ++i) {
+        if (i != 7) { partly.push_back(i); }
+    }
+    for (int j = 0; j < routes; ++j) {
+        expect(ids[routes + j] == j, "router index of a NaN row");
+        expect(ids[2 * routes + j] == partly[j], "router index of a partly NaN row");
+        expect(ids[3 * routes + j] == ids[j], "a NaN row changed another row's experts");
     }
 }
 
@@ -1881,6 +1911,60 @@ void split_query_heads() {
     rng = saved;
 }
 
+// A token's result is the same alone, as in a decode step, and in the check of any drafts: every
+// width up to piece_tokens gives the bits of the widest call, whose rows wait in the cache.
+template <class G>
+void same_widths(KvForm form, int base) {
+    constexpr int H = G::index_heads, QW = G::query_heads * 256, most = k::piece_tokens;
+    const int end = base + most;
+    Array<int> pos(1), first(1), top(most * index_top);
+    Array<unsigned> scores(std::size_t(most) * k::index_stride(end));
+    Array<float> parts(std::size_t(most) * k::attention_parts<G>);
+    Array<unsigned char> cache(std::size_t(end) * row_layout(form).bytes);
+    Array<B> q(most * QW), iq(most * H * 128), iw(most * H), y(most * QW),
+        keys(std::size_t(end) * 256), v(std::size_t(end) * 256), ik(std::size_t(end) * 128);
+    q.random(.25f);
+    iq.random();
+    iw.random();
+    keys.random();
+    v.random();
+    ik.random();
+    first[0] = 1;
+    first.upload();
+    k::Attention early{};
+    early.k = keys.p(), early.v = v.p(), early.idx_k = ik.p(), early.form = form;
+    k::draft_cache<G>(early, cache.p(), first.p(), base, nullptr);
+    const auto run = [&](int from, int n) {
+        const std::size_t row = std::size_t(base + from);
+        pos[0]                = base + from;
+        pos.upload();
+        k::Attention a{q.p() + std::size_t(from) * QW,
+                       keys.p() + row * 256,
+                       v.p() + row * 256,
+                       iq.p() + std::size_t(from) * H * 128,
+                       ik.p() + row * 128,
+                       iw.p() + std::size_t(from) * H,
+                       y.p() + std::size_t(from) * QW,
+                       scores.p(),
+                       top.p()};
+        a.form = form;
+        k::attend<G>(a, cache.p(), pos.p(), base + from + n, n, parts.p(), n, nullptr);
+    };
+    run(0, most);
+    y.load();
+    const std::vector<B> want = y.host;
+    for (int width = 1; width < most; ++width) {
+        for (int from = 0; from < most; from += width) { run(from, std::min(width, most - from)); }
+        y.load();
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            expect(std::memcmp(&y.host[i], &want[i], sizeof(B)) == 0,
+                   std::string(G::name) + " attention: token " + std::to_string(i / QW) +
+                       " of a call of " + std::to_string(width) + " differs from the call of " +
+                       std::to_string(most));
+        }
+    }
+}
+
 template <class G>
 void draft() {
     // At a chunk boundary the first pair uses the preceding target's final row.
@@ -2081,7 +2165,10 @@ void geometry(bool wide_calls) {
     recurrent<G>({3, 2});
     recurrent<G>({130, 5, 97});
     recurrent_range<G>();
-    for (int routes : {1, 4, selected, most_selected}) { routing<G>(routes); }
+    for (int routes : {1, 4, selected, most_selected}) {
+        routing<G>(routes);
+        routing_nan<G>(routes);
+    }
     products<G>(1, selected);
     products<G>(6, 14);
     products<G>(190, 14);
@@ -2118,6 +2205,10 @@ void geometry(bool wide_calls) {
         coded_attention<G>(form, name, index_top + 500, 1, key_bound, value_bound);
         coded_attention<G>(form, name, index_top - 1, 5, key_bound, value_bound);
         coded_attention<G>(form, name, 6000, 17, key_bound, value_bound);
+    }
+    for (const KvForm form : {KvForm::Exact, KvForm::Bf16, KvForm::K8v4, KvForm::Rk4v4}) {
+        same_widths<G>(form, 300);
+        same_widths<G>(form, index_top + 700);
     }
     draft<G>();
     split_query_heads<G>();
